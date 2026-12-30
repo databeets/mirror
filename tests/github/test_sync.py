@@ -26,7 +26,7 @@ from mirror.sources.github.types import MetadataOptions, MetadataResult
 ACME = '[orgs.acme]\ngithub = "acme"\nmode = "all-non-archived"\n'
 GIB = 1024 * 1024
 REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
-STATUS = "status --porcelain --ignored --untracked-files=normal"
+STATUS = "status --porcelain=v1 -z --ignored=matching --untracked-files=all"
 NOW = "2026-10-25T13:15:00Z"
 PUSHED_LATER = "2026-10-25T00:00:00Z"
 
@@ -444,9 +444,95 @@ def test_sync_20_unborn_head_goes_straight_to_the_merge(world, sync):
     assert "merge-base" not in commands and commands[-1] == "merge"
 
 
+# .DS_Store files are noise, not changes (SYNC-20 step 1)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "?? .DS_Store\0",  # at the clone root, untracked
+        "!! .DS_Store\0",  # at the clone root, ignored
+        "?? docs/img/.DS_Store\0",  # nested, untracked
+        "!! docs/img/.DS_Store\0",  # nested, ignored
+        "?? .DS_Store\0!! src/.DS_Store\0?? a b/.DS_Store\0",  # several at once
+    ],
+)
+def test_sync_20_ds_store_alone_does_not_block_the_fetch(world, sync, status):
+    fetchable(world)
+    world.git["acme/api", "status"] = ok(status)
+    assert sync() == 0
+    commands = world.git_commands("acme/api")
+    assert "fetch --prune origin" in commands and commands[-1].startswith("merge --ff-only")
+    # Nothing removes or cleans the files: only reads, the fetch and the fast-forward ran.
+    assert not [c for c in commands if c.split()[0] in ("clean", "rm", "reset", "stash", "restore")]
+    entry = world.entry("acme/api")
+    assert (entry.last_status, entry.last_error) == ("fetched", "")
+    assert entry.last_fetch >= entry.github_pushed_at  # what `status` counts as fresh
+    assert "dirty" not in world.out
+
+
+@pytest.mark.parametrize(
+    ("status", "count"),
+    [
+        ("!! .env\0", 1),  # another ignored file
+        ("?? notes.txt\0", 1),  # an untracked file
+        (" M README.md\0", 1),  # a tracked modification
+        (" D README.md\0", 1),  # a tracked deletion
+        (" M .DS_Store\0", 1),  # a tracked .DS_Store that changed is a change like any other
+        ("?? .DS_Store\0!! .env\0", 1),  # noise does not hide a real one, and is not counted
+        ("?? docs/.DS_Store\0?? notes.txt\0 M a\0", 2),
+        ("?? x.DS_Store\0", 1),  # the name only ends with it
+        ("?? .DS_Store.bak\0", 1),  # the name only starts with it
+        ("?? .DS_Store/inner\0", 1),  # a folder of that name
+        ("!! .DS_Store/\0", 1),  # an ignored folder of that name
+        ("?? .ds_store\0", 1),  # another spelling is another file
+        ("R  new/.DS_Store\0old/.DS_Store\0", 1),  # staged: tracked, so a change
+    ],
+)
+def test_sync_20_everything_else_still_makes_the_clone_dirty(world, sync, status, count):
+    fetchable(world)
+    world.git["acme/api", "status"] = ok(status)
+    assert sync() == 0
+    assert world.git_commands("acme/api") == [STATUS]
+    entry = world.entry("acme/api")
+    assert (entry.last_status, entry.last_error) == (
+        "dirty",
+        f"{count} changed, untracked or ignored paths",
+    )
+
+
+def test_sync_20_ds_store_is_not_written_over_by_a_file_upstream_added(world, sync):
+    fetchable(world)
+    world.git["acme/api", "status"] = ok("!! docs/.DS_Store\0?? .DS_Store\0")
+    world.git["acme/api", "ls-tree"] = ok("docs/.DS_Store\0")
+    assert sync() == 0
+    commands = world.git_commands("acme/api")
+    assert "ls-tree -r -z --name-only refs/remotes/origin/main -- docs/.DS_Store .DS_Store" in commands
+    assert not [c for c in commands if c.split()[0] in ("merge", "checkout")]
+    entry = world.entry("acme/api")
+    assert (entry.last_status, entry.last_error) == (
+        "dirty",
+        "origin/main has a file where a local docs/.DS_Store lies",
+    )
+
+
+def test_sync_20_status_entries_are_split_on_nul_and_renames_take_two_fields():
+    from mirror.sources.github.sync import is_noise, parse_status
+
+    text = "?? a b/.DS_Store\0R  new name\0old/.DS_Store\0 M line\nbreak\0!! .DS_Store\0"
+    assert parse_status(text) == [
+        ("??", "a b/.DS_Store"),
+        ("R ", "new name"),
+        (" M", "line\nbreak"),
+        ("!!", ".DS_Store"),
+    ]
+    assert parse_status("") == []
+    assert [is_noise(code, path) for code, path in parse_status(text)] == [True, False, False, True]
+
+
 def test_sync_22_dirty_clone_is_left_untouched(world, sync):
     fetchable(world)
-    world.git["acme/api", "status"] = ok(" M a\n?? b\n!! .env\n")
+    world.git["acme/api", "status"] = ok(" M a\0?? b\0!! .env\0")
     assert sync() == 0
     assert world.git_commands("acme/api") == [STATUS]
     entry = world.entry("acme/api")

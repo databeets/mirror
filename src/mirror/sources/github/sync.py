@@ -228,6 +228,53 @@ def _end(entry: Entry, status: str, error: str = "") -> str:
     return status
 
 
+# Files the operating system leaves behind in any folder that is looked at (macOS Finder). Untracked
+# or ignored, they say nothing about the clone and do not make it dirty (SYNC-20).
+NOISE_NAMES = frozenset({".DS_Store"})
+# One NUL-ended entry per path, every untracked file on its own line, an ignored folder as one entry.
+STATUS_ARGS = ("status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all")
+_LS_TREE_CHUNK = 200
+
+
+def parse_status(text: str) -> list[tuple[str, str]]:
+    """The `(XY, path)` entries of `git status --porcelain=v1 -z` output.
+
+    A renamed or copied entry is followed by its old path as a field of its own, which is not an
+    entry. Paths come unquoted in this format, whatever characters they hold.
+    """
+    entries: list[tuple[str, str]] = []
+    fields = text.split("\0")
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if len(field) < 4 or field[2] != " ":
+            continue  # the empty field after the last NUL, or nothing this format writes
+        code, path = field[:2], field[3:]
+        if "R" in code or "C" in code:
+            index += 1
+        entries.append((code, path))
+    return entries
+
+
+def is_noise(code: str, path: str) -> bool:
+    """An untracked or ignored file whose name is exactly one of NOISE_NAMES, in any folder."""
+    return code in ("??", "!!") and not path.endswith("/") and path.rsplit("/", 1)[-1] in NOISE_NAMES
+
+
+def _tracked_upstream(ctx: Context, path: Path, upstream: str, names: list[str]) -> list[str] | Result:
+    """Those of `names` that `upstream` holds as files, or the failed git result."""
+    found: list[str] = []
+    for start in range(0, len(names), _LS_TREE_CHUNK):
+        chunk = names[start : start + _LS_TREE_CHUNK]
+        listed = _git(ctx, path, "ls-tree", "-r", "-z", "--name-only", upstream, "--", *chunk)
+        if not listed.ok:
+            return listed
+        wanted = set(chunk)
+        found.extend(name for name in listed.stdout.split("\0") if name in wanted)
+    return found
+
+
 def fetch_repo(ctx: Context, layout: Layout, entry: Entry, info: RepoInfo) -> str:
     """Bring a clone up to date (SYNC-20). Updates `entry`.
 
@@ -250,11 +297,13 @@ def fetch_repo(ctx: Context, layout: Layout, entry: Entry, info: RepoInfo) -> st
         return _end(entry, "failed", "the folder is not a git clone")
     # Ignored files count: a fast-forward overwrites them without a word when upstream adds a
     # file of that name. The last option overrides a `status.showUntrackedFiles = no`.
-    status = _git(ctx, path, "status", "--porcelain", "--ignored", "--untracked-files=normal")
+    status = _git(ctx, path, *STATUS_ARGS)
     if not status.ok:
         return failed(status)
-    if status.stdout.strip():
-        changed = len(status.stdout.splitlines())
+    entries = parse_status(status.stdout)
+    noise = [name for code, name in entries if is_noise(code, name)]
+    changed = len(entries) - len(noise)
+    if changed:
         return _end(entry, "dirty", f"{changed} changed, untracked or ignored paths")
 
     refspec = _ensure_refspec(ctx, path)
@@ -274,6 +323,15 @@ def fetch_repo(ctx: Context, layout: Layout, entry: Entry, info: RepoInfo) -> st
             return fetched()  # an empty repository
         message = f"origin has no branch {branch}, which GitHub names as the default branch"
         return _end(entry, "failed", message)
+
+    if noise:
+        # The one way a noise file could still be written over: upstream has a file at that very path.
+        clash = _tracked_upstream(ctx, path, upstream, noise)
+        if isinstance(clash, Result):
+            return failed(clash)
+        if clash:
+            shown = clash[0] if len(clash) == 1 else f"{clash[0]} and {len(clash) - 1} more"
+            return _end(entry, "dirty", f"origin/{branch} has a file where a local {shown} lies")
 
     current = _git(ctx, path, "symbolic-ref", "--short", "-q", "HEAD")
     if not current.ok or current.stdout.strip() != branch:

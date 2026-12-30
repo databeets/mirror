@@ -190,7 +190,8 @@ Every `mirror github` command also takes `--config PATH`. `--only` takes `name` 
 | Otherwise | Up to date. No git command runs |
 | Left the scope (excluded, archived, gone from GitHub, org removed, grown past the size cap) | Retired to `_retired/<alias>/<name>`; a time stamp is added if that exists |
 | Over `size_cap_mb` and never cloned | Not cloned; recorded as `skipped_large` |
-| Local changes, untracked files or ignored files (build output, `.env`, `.DS_Store`) | `dirty`: nothing is fetched or changed |
+| Local changes, untracked files or ignored files (build output, `.env`) | `dirty`: nothing is fetched or changed |
+| Only untracked or ignored `.DS_Store` files, in any folder | Not dirty: the files are left as they are and the clone is fetched as usual |
 | Default branch cannot fast-forward | `diverged`: fetched, but the working tree is left as it is |
 | Git command fails | `failed`; tried again next sync |
 
@@ -211,7 +212,8 @@ Point `root` at the folder and run `mirror github plan`, which writes nothing. N
   adopts the ones already on disk and clones only the missing ones.
 - With a manifest that `mirror` can read, the entries are used as they are and only repositories with new
   pushes are fetched.
-- A folder with local changes, untracked files or ignored files is reported `dirty` and left alone; a
+- A folder with local changes, untracked files or ignored files is reported `dirty` and left alone
+  (`.DS_Store` files that Finder leaves behind do not count); a
   folder that is not a clone of that repository is reported `failed` and left alone.
 - Folders under the root that match no repository in scope are never touched; only repositories recorded
   in the manifest can be retired.

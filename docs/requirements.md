@@ -595,16 +595,31 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 
 - SYNC-20. A fetch of the clone at `<path>` with GitHub default branch `<D>` runs these steps
   (every git command as `git -C <path> ...`):
-  1. `git status --porcelain --ignored --untracked-files=normal`. Any output means the clone is
-     `dirty`: nothing else runs, `last_error` is `<N> changed, untracked or ignored paths` where N
-     is the number of output lines. Ignored files count because a fast-forward would overwrite
-     them. The last option overrides a `status.showUntrackedFiles = no` in the user's git config.
+  1. `git status --porcelain=v1 -z --ignored=matching --untracked-files=all`. The output is a
+     list of entries ended by NUL, each `XY <path>` with the path unquoted; an entry whose `XY`
+     holds `R` or `C` is followed by one more NUL-ended field, its old path, which is not an
+     entry. An entry is *noise* when its `XY` is `??` (untracked) or `!!` (ignored), its path does
+     not end with `/`, and the part of the path after the last `/` is exactly `.DS_Store`: the
+     file macOS Finder leaves in any folder that is looked at, at the root of the clone or in any
+     folder below it. Names that only contain it (`x.DS_Store`, `.DS_Store.bak`, `.ds_store`), a
+     folder of that name, and a tracked `.DS_Store` that is modified, deleted or staged are not
+     noise. When any entry is not noise the clone is `dirty`: nothing else runs, and `last_error`
+     is `<N> changed, untracked or ignored paths` where N is the number of entries that are not
+     noise. Ignored files count because a fast-forward would overwrite them. The last option
+     overrides a `status.showUntrackedFiles = no` in the user's git config. A clone whose only
+     entries are noise is not dirty: the steps below run as for a clean clone, the noise files
+     are never deleted, changed or cleaned, and a successful fetch gives `fetched` as usual.
   2. The refspec check of SYNC-19, then `git fetch --prune origin`, for every clone mode. Failure
      means `failed`.
   3. `git rev-parse --verify --quiet refs/remotes/origin/<D>`. On a non-zero exit,
      `git for-each-ref --count=1 refs/remotes/origin/` tells whether origin has any branch. No
      output means the repository is empty: the fetch is complete and successful. Otherwise it is
      `failed` with `origin has no branch <D>, which GitHub names as the default branch`.
+     When step 1 found noise files, `git ls-tree -r -z --name-only refs/remotes/origin/<D> --
+     <noise paths>` (at most 200 paths a command) then tells whether origin's default branch
+     holds a file at one of those very paths, which a checkout or fast-forward could write over.
+     If it does, the clone is `dirty`, nothing else runs, and `last_error` is
+     `origin/<D> has a file where a local <path> lies` (`<path> and <K> more` for several).
   4. `git symbolic-ref --short -q HEAD`. When the output differs from `<D>` (or the command
      fails), the default branch is checked out: `git checkout <D> --` when
      `git rev-parse --verify --quiet refs/heads/<D>` succeeds, otherwise

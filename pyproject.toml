@@ -1,6 +1,6 @@
 [project]
 name = "mirror"
-version = "0.1.0"
+version = "0.1.1"
 description = "Keeps read-only local copies of remote content for local searching"
 requires-python = ">=3.11"
 license = "MIT"
