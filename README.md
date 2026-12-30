@@ -200,6 +200,27 @@ Local changes are only noticed when a repository is due for a fetch.
 
 If an org cannot be listed at all, nothing in it is changed.
 
+### Starting from a folder that already holds clones
+
+Point `root` at the folder and run `mirror github plan`, which writes nothing. Nothing is cloned again:
+
+- A folder at `<root>/<alias>/<name>` whose `origin` names the same GitHub repository is adopted: it is
+  fetched in place and recorded as `cloned`, with its clone mode detected. Its `origin` URL is kept as it
+  is, whatever `transport` says.
+- Without a `<root>/.github/manifest.json`, `plan` lists every repository under "to clone"; the sync then
+  adopts the ones already on disk and clones only the missing ones.
+- With a manifest that `mirror` can read, the entries are used as they are and only repositories with new
+  pushes are fetched.
+- A folder with local changes, untracked files or ignored files is reported `dirty` and left alone; a
+  folder that is not a clone of that repository is reported `failed` and left alone.
+- Folders under the root that match no repository in scope are never touched; only repositories recorded
+  in the manifest can be retired.
+
+If another tool wrote state files into `<root>/.github/` and `plan` reports that it cannot read them, move
+that folder aside (for example to `<root>/.github.old`) and run `plan` again: the clones are adopted and
+the manifest and metadata snapshots are rebuilt. Stop any other scheduled job that syncs the same folder
+first.
+
 ## Repository metadata
 
 A snapshot is stored at `<root>/.github/metadata/<alias>/<name>.json`. The **tier** sets how much is read.
