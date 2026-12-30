@@ -73,3 +73,19 @@ def test_system_zone_round_trips_through_a_repeated_hour(chicago):
 
 def test_system_clock_is_utc():
     assert SystemClock().now().utcoffset() == timedelta(0)
+
+
+def test_executable_named_by_a_wrapper_is_used_as_given(tmp_path):
+    from mirror.core.context import _find_executable
+
+    real = tmp_path / "cellar" / "mirror"
+    real.parent.mkdir()
+    real.write_text("#!/bin/sh\n")
+    link = tmp_path / "bin" / "mirror"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    # The stable link is kept, not resolved to the versioned file behind it.
+    assert _find_executable("/somewhere/entry.py", str(link)) == link
+    # A relative or missing path is ignored.
+    assert _find_executable(str(real), "mirror") == real.resolve()
+    assert _find_executable(str(real), str(tmp_path / "gone")) == real.resolve()

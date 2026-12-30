@@ -1574,6 +1574,9 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - LA-4. `<mirror executable>` is the absolute path of the `mirror` command that is running. Both
   plists pin it and the absolute config path. When the executable cannot be determined the
   command exits 2.
+  When the environment variable `MIRROR_EXECUTABLE` holds the absolute path of an existing file, that
+  path is used as given, without resolving links: a wrapper script (a package manager's, for example)
+  sets it to the stable command, because its own path may change with every upgrade.
 - LA-5. `EnvironmentVariables` holds `PATH`: the folder of `<mirror executable>` first, then the
   fixed value `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, so `git` and `gh`
   are found. A folder of the fixed value that equals the first one is not repeated.

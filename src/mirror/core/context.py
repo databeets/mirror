@@ -111,7 +111,11 @@ class Context:
             self.stderr = open(os.devnull, "w")
 
 
-def _find_executable(argv0: str) -> Path | None:
+def _find_executable(argv0: str, pinned: str = "") -> Path | None:
+    # A wrapper script (a Homebrew formula's, say) names the stable command to run it by in
+    # MIRROR_EXECUTABLE: its own argv[0] is a versioned path that an upgrade removes.
+    if pinned and Path(pinned).is_absolute() and Path(pinned).is_file():
+        return Path(pinned)
     # Under `python -m mirror` argv[0] is __main__.py, which cannot be run as a command.
     started_as = Path(argv0)
     if started_as.name == "mirror" and started_as.is_file():
@@ -129,6 +133,6 @@ def real_context() -> Context:
         cwd=Path.cwd(),
         environ=os.environ,
         clock=SystemClock(),
-        executable=_find_executable(sys.argv[0] if sys.argv else ""),
+        executable=_find_executable(sys.argv[0] if sys.argv else "", os.environ.get("MIRROR_EXECUTABLE", "")),
         pid=os.getpid(),
     )
