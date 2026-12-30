@@ -13,6 +13,7 @@ from mirror.core.runner import (
     SubprocessRunner,
     git_env,
     quote_command,
+    redact_urls,
 )
 from mirror.core.testing import FakeRunner, fail, ok
 
@@ -89,6 +90,19 @@ def test_sync_8_git_env(ctx):
     assert ctx.environ == {"GIT_SSH_COMMAND": "ssh -i key"}
 
 
+def test_sync_8_git_env_drops_variables_that_name_another_repository(ctx):
+    ctx.environ = {"HOME": "/h", "GIT_DIR": "/other/.git", "GIT_WORK_TREE": "/other", "GIT_INDEX_FILE": "/other/i"}
+    env = git_env(ctx)
+    assert "GIT_DIR" not in env and "GIT_WORK_TREE" not in env and "GIT_INDEX_FILE" not in env
+    assert env["HOME"] == "/h"
+
+
+def test_gh_8_owner_login_may_hold_an_underscore():
+    from mirror.sources.github.types import is_login
+
+    assert is_login("name_company") and is_login("acme-inc") and not is_login("a/b") and not is_login("..")
+
+
 def test_quote_command():
     assert quote_command(["git", "clone", "a b"]) == "git clone 'a b'"
 
@@ -113,3 +127,22 @@ def test_fake_runner_gh_api():
     runner.on_gh_api("repos/a/b", status=404, message="Not Found")
     assert runner.run(["gh", "api", "rate_limit"]).stdout == '{"a": 1}'
     assert runner.run(["gh", "api", "repos/a/b"]).stderr == "gh: Not Found (HTTP 404)\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("https://user:token@host/a/b.git", "https://<redacted>@host/a/b.git"),
+        ("'HTTPS://token@host/a': 'http://u:p@q@proxy:80'",
+         "'HTTPS://<redacted>@host/a': 'http://<redacted>@proxy:80'"),
+        ("https://host/a?x=b@c and git@github.com:a/b.git",
+         "https://host/a?x=b@c and git@github.com:a/b.git"),
+    ],
+)
+def test_sec_6_credentials_in_urls_are_redacted(text, shown):
+    assert redact_urls(text) == shown
+
+
+def test_sec_6_quoted_command_shows_no_credentials():
+    command = quote_command(["git", "clone", "https://user:token@host/a", "x"])
+    assert command == "git clone 'https://<redacted>@host/a' x"

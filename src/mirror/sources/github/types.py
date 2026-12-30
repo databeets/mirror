@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,6 +15,10 @@ if TYPE_CHECKING:
     from mirror.sources.github.api import GitHub
     from mirror.sources.github.config import GitHubConfig
     from mirror.sources.github.manifest import Manifest
+
+ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+REPO_NAME_PATTERN = r"^[A-Za-z0-9._-]+$"
+LOGIN_PATTERN = r"^[A-Za-z0-9_-]+$"
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,20 @@ class MetadataPlanLine(Protocol):
     def __call__(self, ctx: Context, config: GitHubConfig, keys: Sequence[str]) -> str:
         """The last line of the plan output (PLAN-7, BUD-9) for the candidate keys."""
         ...
+
+
+def is_alias(text: str) -> bool:
+    """Whether the text can name the folder of an org (CFG-8)."""
+    return re.fullmatch(ALIAS_PATTERN, text) is not None
+
+
+def is_repo_name(text: str) -> bool:
+    """Whether the text can be a repository name, and so one path component (GH-8)."""
+    return re.fullmatch(REPO_NAME_PATTERN, text) is not None and text not in (".", "..")
+
+
+def is_login(text: str) -> bool:
+    return re.fullmatch(LOGIN_PATTERN, text) is not None
 
 
 def key_matches(only: str, key: str) -> bool:

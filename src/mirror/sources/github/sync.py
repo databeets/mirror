@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -27,6 +28,7 @@ from mirror.core.runner import (
     TraceHook,
     git_env,
     quote_command,
+    redact_urls,
 )
 from mirror.core.timeutil import format_size_kib, utc_iso, utc_stamp
 from mirror.sources.github.api import ApiResponse, GitHub, RepoInfo, check_git
@@ -34,7 +36,6 @@ from mirror.sources.github.config import GitHubConfig
 from mirror.sources.github.layout import Layout
 from mirror.sources.github.manifest import Entry, Manifest
 from mirror.sources.github.scope import (
-    OrgScope,
     Plan,
     PlanItem,
     build_plan,
@@ -50,7 +51,7 @@ from mirror.sources.github.types import (
     key_matches,
 )
 
-TRANSFER_TIMEOUT = 3600.0  # git clone and git fetch
+TRANSFER_TIMEOUT = 3600.0  # git commands that may download objects
 GIT_TIMEOUT = 120.0  # every other git command
 MAX_ERROR_LENGTH = 300
 
@@ -69,9 +70,10 @@ METADATA_COUNTS = ("refreshed", "skipped_fresh", "skipped_budget", "failed")
 
 _CLONE_ARGS = {
     "blobless": ["--filter=blob:none"],
-    "shallow": ["--depth", "1"],
+    "shallow": ["--depth", "1", "--no-single-branch"],
     "full": [],
 }
+_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
 _REMOTE = re.compile(
     r"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)"
     r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?",
@@ -107,7 +109,7 @@ def _git(ctx: Context, path: Path, *args: str, timeout: float = GIT_TIMEOUT) -> 
 def _git_error(result: Result) -> str:
     """SYNC-23."""
     lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
-    return lines[-1][:MAX_ERROR_LENGTH] if lines else f"git exited {result.returncode}"
+    return redact_urls(lines[-1])[:MAX_ERROR_LENGTH] if lines else f"git exited {result.returncode}"
 
 
 def _os_error(exc: OSError) -> str:
@@ -148,20 +150,23 @@ def clone_repo(ctx: Context, config: GitHubConfig, entry: Entry, info: RepoInfo)
     tmp = config.layout.tmp_clone_path(entry.alias, entry.name)
     url = info.ssh_url if config.transport == "ssh" else info.clone_url
     try:
-        _remove(tmp)
+        _remove_tmp(config.layout, tmp)
         tmp.parent.mkdir(parents=True, exist_ok=True)
         result = ctx.runner.run(
             ["git", "clone", *_CLONE_ARGS[config.clone], url, str(tmp)],
             env=git_env(ctx),
             timeout=TRANSFER_TIMEOUT,
         )
+        if result.ok:
+            result = _ensure_refspec(ctx, tmp)
         if not result.ok:
-            _remove(tmp)
+            _remove_tmp(config.layout, tmp)
             return _end(entry, "failed", _git_error(result))
         path.parent.mkdir(parents=True, exist_ok=True)
         os.rename(tmp, path)
     except OSError as exc:
-        shutil.rmtree(tmp, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            _remove_tmp(config.layout, tmp)
         return _end(entry, "failed", _os_error(exc))
     entry.clone_mode = config.clone
     entry.cloned_at = entry.last_fetch = started
@@ -189,7 +194,24 @@ def _adopt(
     return "adopted"
 
 
-def _remove(path: Path) -> None:
+def _ensure_refspec(ctx: Context, path: Path) -> Result:
+    """Make fetches bring every branch (SYNC-19).
+
+    A clone made with `--depth 1` alone, or by some git versions from an empty repository, would
+    never see a new default branch.
+    """
+    known = _git(ctx, path, "config", "--get-all", "remote.origin.fetch")
+    if _REFSPEC in known.stdout.splitlines():
+        return known
+    return _git(ctx, path, "config", "--replace-all", "remote.origin.fetch", _REFSPEC)
+
+
+def _remove_tmp(layout: Layout, path: Path) -> None:
+    """Remove a temporary clone. Refuses anything outside `<root>/.github/tmp/` (SYNC-13)."""
+    tmp_dir = layout.state_dir.resolve() / layout.tmp_dir.name
+    # The parent is resolved, not the path: a link in its place is removed, not followed.
+    if path.name in ("", "..") or tmp_dir not in (path.parent.resolve() / path.name).parents:
+        raise OSError(f"refusing to remove {path}: it is not inside {tmp_dir}")
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
     else:
@@ -222,13 +244,18 @@ def fetch_repo(ctx: Context, layout: Layout, entry: Entry, info: RepoInfo) -> st
 
     if not _is_work_tree(path):
         return _end(entry, "failed", "the folder is not a git clone")
-    status = _git(ctx, path, "status", "--porcelain")
+    # Ignored files count: a fast-forward overwrites them without a word when upstream adds a
+    # file of that name. The last option overrides a `status.showUntrackedFiles = no`.
+    status = _git(ctx, path, "status", "--porcelain", "--ignored", "--untracked-files=normal")
     if not status.ok:
         return failed(status)
     if status.stdout.strip():
         changed = len(status.stdout.splitlines())
-        return _end(entry, "dirty", f"{changed} changed or untracked paths")
+        return _end(entry, "dirty", f"{changed} changed, untracked or ignored paths")
 
+    refspec = _ensure_refspec(ctx, path)
+    if not refspec.ok:
+        return failed(refspec)
     fetch = _git(ctx, path, "fetch", "--prune", "origin", timeout=TRANSFER_TIMEOUT)
     if not fetch.ok:
         return failed(fetch)
@@ -236,11 +263,22 @@ def fetch_repo(ctx: Context, layout: Layout, entry: Entry, info: RepoInfo) -> st
     if known.returncode in (RC_TIMEOUT, RC_NOT_FOUND):
         return failed(known)
     if not known.ok:
-        return fetched()  # an empty repository
+        branches = _git(ctx, path, "for-each-ref", "--count=1", "refs/remotes/origin/")
+        if not branches.ok:
+            return failed(branches)
+        if not branches.stdout.strip():
+            return fetched()  # an empty repository
+        message = f"origin has no branch {branch}, which GitHub names as the default branch"
+        return _end(entry, "failed", message)
 
     current = _git(ctx, path, "symbolic-ref", "--short", "-q", "HEAD")
     if not current.ok or current.stdout.strip() != branch:
-        checkout = _git(ctx, path, "checkout", branch)
+        # `--` and the full command keep git from taking the branch for a path of that name.
+        local = _git(ctx, path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+        if local.returncode in (RC_TIMEOUT, RC_NOT_FOUND):
+            return failed(local)
+        target = [branch] if local.ok else ["-b", branch, "--track", f"origin/{branch}"]
+        checkout = _git(ctx, path, "checkout", *target, "--", timeout=TRANSFER_TIMEOUT)
         if not checkout.ok:
             return failed(checkout)
     if _git(ctx, path, "rev-parse", "--verify", "--quiet", "HEAD").ok:
@@ -249,7 +287,7 @@ def fetch_repo(ctx: Context, layout: Layout, entry: Entry, info: RepoInfo) -> st
             return _end(entry, "diverged", f"{branch} cannot fast-forward to origin/{branch}")
         if not ancestor.ok:
             return failed(ancestor)
-    merge = _git(ctx, path, "merge", "--ff-only", upstream)
+    merge = _git(ctx, path, "merge", "--ff-only", upstream, timeout=TRANSFER_TIMEOUT)
     return fetched() if merge.ok else failed(merge)
 
 
@@ -259,7 +297,7 @@ def retire_repo(ctx: Context, layout: Layout, entry: Entry, reason: str) -> str:
     Returns "retired" or "failed". The manifest has no field for `reason`; the caller prints it.
     """
     now = ctx.clock.now()
-    target = layout.retired_dir / entry.alias / entry.name
+    target = layout.retired_path(entry.alias, entry.name)
     if os.path.lexists(target):
         target = target.with_name(f"{entry.name}.{utc_stamp(now)}")
     try:
@@ -276,13 +314,14 @@ def retire_repo(ctx: Context, layout: Layout, entry: Entry, reason: str) -> str:
 
 
 def command_trace(write: Callable[[str], None], *, git_output: bool) -> TraceHook:
-    """The hook behind `--verbose`. The output of `gh` is never shown (OUT-7, SEC-4)."""
+    """The hook behind `--verbose`. Shows no output of `gh` (OUT-7, SEC-4) and no credentials
+    in URLs (SEC-6)."""
 
     def trace(result: Result, cwd: Path | None) -> None:
         lines = [f"$ {quote_command(result.args)}"]
         if git_output and result.args[0] == "git":
             output = [*result.stdout.splitlines(), *result.stderr.splitlines()]
-            lines += [f"    {line}" for line in output]
+            lines += [f"    {redact_urls(line)}" for line in output]
         lines.append(f"exit {result.returncode}")
         write("\n".join(lines))  # in one piece: commands of several threads end together
 
@@ -337,7 +376,7 @@ def run_plan(
     github = GitHub(ctx)
     github.check_auth()
     _warn_about_roster(ctx.warn, config)
-    manifest = Manifest.load(config.layout.manifest_path)
+    manifest = Manifest.load(config.layout.manifest_path, warn=ctx.warn)
     plan = build_plan(config, manifest, resolve_scope(github, config, org=org), org=org)
     for line in render_plan(
         plan,
@@ -347,17 +386,17 @@ def run_plan(
         metadata_line=metadata_line(ctx, config, plan.keys_in_scope()),
     ):
         ctx.out(line)
-    return EXIT_FAILED if _unreadable(plan) else EXIT_OK
+    return EXIT_FAILED if _org_failures(plan) else EXIT_OK
 
 
 def _dry_run(ctx: Context, config: GitHubConfig, options: SyncOptions, github: GitHub) -> int:
     """SYNC-4."""
     reporter = Reporter(ctx, formatter=sync_progress_line, quiet=options.quiet)
     _warn_about_roster(reporter.warn, config)
-    manifest = Manifest.load(config.layout.manifest_path)
+    manifest = Manifest.load(config.layout.manifest_path, warn=reporter.warn)
     scopes = resolve_scope(github, config, org=options.org)
     plan = build_plan(config, manifest, scopes, org=options.org)
-    unreadable = _report_unreadable(reporter, plan)
+    org_failures = _report_org_failures(reporter, plan)
     _check_only(plan, options.only)
     operations = _select(plan, options)
     for item in operations:
@@ -365,7 +404,7 @@ def _dry_run(ctx: Context, config: GitHubConfig, options: SyncOptions, github: G
         reporter.line(f"would {item.action} {item.key}{reason}")
     _warn_about_guard(reporter, plan, options)
     reporter.finish(f"dry run: {len(operations)} operations; GitHub requests {github.requests}")
-    return EXIT_FAILED if unreadable else EXIT_OK
+    return EXIT_FAILED if org_failures else EXIT_OK
 
 
 def _warn_about_roster(warn: Callable[[str], None], config: GitHubConfig) -> None:
@@ -373,15 +412,23 @@ def _warn_about_roster(warn: Callable[[str], None], config: GitHubConfig) -> Non
         warn("[roster] path is set but rosters are not supported yet; ignored")
 
 
-def _unreadable(plan: Plan) -> list[OrgScope]:
-    return [org.scope for org in plan.orgs.values() if org.scope and not org.scope.readable]
+def _org_failures(plan: Plan) -> list[tuple[str, str]]:
+    """(alias, message) of each org that could not be read (SCOPE-8) and of each repository
+    skipped because of its name (GH-8)."""
+    failures = []
+    for org in plan.orgs.values():
+        if org.scope is not None:
+            if not org.scope.readable:
+                failures.append((org.alias, org.scope.error or ""))
+            failures += [(org.alias, note) for note in org.scope.invalid.values()]
+    return failures
 
 
-def _report_unreadable(reporter: Reporter, plan: Plan) -> list[OrgScope]:
-    scopes = _unreadable(plan)
-    for scope in scopes:
-        reporter.line(f"failed org {scope.alias}: {scope.error}")
-    return scopes
+def _report_org_failures(reporter: Reporter, plan: Plan) -> list[tuple[str, str]]:
+    failures = _org_failures(plan)
+    for alias, message in failures:
+        reporter.line(f"failed org {alias}: {message}")
+    return failures
 
 
 def _check_only(plan: Plan, only: str | None) -> None:
@@ -404,11 +451,13 @@ def _warn_about_guard(reporter: Reporter, plan: Plan, options: SyncOptions) -> d
     for org in plan.orgs.values():
         if org.guard_tripped:
             held_back[org.alias] = org.retire_count
+            # An alias that left the config is no longer a valid value of --org (CLI-6).
+            narrowed = f" --org {org.alias}" if org.scope is not None else ""
             reporter.warn(
                 f"{org.alias}: {org.retire_count} retirements held back by the mass-retirement "
                 f"guard ({guard_limit(org)}). A short GitHub listing is the usual cause: check "
-                '"gh auth status" and the token\'s SSO authorisation. Run "mirror github plan '
-                f'--org {org.alias}" to see them and "mirror github sync --force-retire" if they '
+                '"gh auth status" and the token\'s SSO authorisation. Run "mirror github plan'
+                f'{narrowed}" to see them and "mirror github sync --force-retire" if they '
                 "are intended."
             )
     return held_back
@@ -532,10 +581,10 @@ class _Sync:
         self.phase_failed = 0
 
     def run(self, metadata_step: MetadataStep | None) -> int:
-        self.manifest = Manifest.load(self.layout.manifest_path)
+        self.manifest = Manifest.load(self.layout.manifest_path, warn=self.reporter.warn)
         _warn_about_roster(self.reporter.warn, self.config)
         plan = self._plan()
-        unreadable = _report_unreadable(self.reporter, plan)
+        org_failures = _report_org_failures(self.reporter, plan)
         if not self.cancel.is_set():
             _check_only(plan, self.options.only)
         self._refresh_manifest(plan)
@@ -550,7 +599,7 @@ class _Sync:
         result, metadata = self._metadata(metadata_step)
 
         record_path = self.layout.new_run_record_path(self.started, kind="sync")
-        record = self._record(record_path.stem, plan, unreadable, held_back, result, metadata)
+        record = self._record(record_path.stem, plan, org_failures, held_back, result, metadata)
         write_json_atomic(record_path, record)
         self.reporter.finish(sync_summary_line(record, record_path))
         return record["exit_status"]
@@ -721,7 +770,7 @@ class _Sync:
         self,
         run_id: str,
         plan: Plan,
-        unreadable: list[OrgScope],
+        org_failures: list[tuple[str, str]],
         held_back: dict[str, int],
         result: MetadataResult | None,
         metadata: dict[str, int] | None,
@@ -741,7 +790,7 @@ class _Sync:
                 counts["up_to_date"] += 1
             elif item.action == "skip_large":
                 counts["skipped_large"] += 1
-        failures += [{"name": org.alias, "message": org.error or ""} for org in unreadable]
+        failures += [{"name": alias, "message": message} for alias, message in org_failures]
         for failure in result.failures if result else []:
             if failure["name"] == "rate limit":
                 message = f"rate limit: {failure['message']}"

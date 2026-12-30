@@ -48,15 +48,15 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - GEN-6. Inside the root the tool must never delete mirrored content. A clone that leaves the
   scope is moved (RET requirements). The only things the tool removes are its own scratch items:
   leftovers under `<root>/.github/tmp/` and the file `progress.json`.
-- GEN-7. The tool must never edit, commit, push or create branches in a clone. A clone is a cache
-  for reading; the only changes the tool makes in it are `git fetch`, a checkout of the default
-  branch and a fast-forward merge.
+- GEN-7. The tool must never edit, commit or push in a clone. A clone is a cache for reading; the
+  only changes the tool makes in it are its fetch refspec (SYNC-19), `git fetch`, a checkout of the
+  default branch (creating the local branch when it is missing) and a fast-forward merge.
 - GEN-8. Every timestamp the tool writes (files, API, output) is UTC in the form
   `YYYY-MM-DDTHH:MM:SSZ` (seconds precision), called "UTC time" below. In file names the compact
   form `YYYYMMDDTHHMMSSZ` is used, called "UTC stamp". Schedule times are the only local times.
 - GEN-9. Every JSON file the tool writes uses UTF-8, two-space indent, sorted keys, a trailing
-  newline, and is written atomically: write a temporary file in the same folder, then rename it
-  over the target. The lock file (LOCK-2) is the one exception: it is written in place.
+  newline, and is written atomically: write a temporary file in the same folder, flush it to disk
+  (`fsync`), rename it over the target, then flush the folder where the platform allows it. The lock file (LOCK-2) is the one exception: it is written in place.
 - GEN-10. Error messages go to stderr in the form `mirror: error: <message>`. Warnings go to
   stderr in the form `warning: <message>`. Normal output goes to stdout.
 - GEN-11. Sizes shown to people are formatted from kibibytes: 1,048,576 KiB or more as `X.Y GiB`,
@@ -110,7 +110,8 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 
 - EXIT-1. Exit code 0: the command did what was asked.
 - EXIT-2. Exit code 1: the command ran, and at least one of these happened: a repository ended
-  with status `failed`; an org could not be read from GitHub; the metadata of a repository could
+  with status `failed`; an org could not be read from GitHub; GitHub's answer held an invalid
+  repository name (GH-8); the metadata of a repository could
   not be read (metadata `failed`); a rate limit stopped a metadata run; the rate limit could not
   be read (BUD-3); the run was interrupted (SYNC-40).
 - EXIT-3. Exit code 2: the command could not run: usage error, config error, `gh` or `git` missing,
@@ -331,6 +332,9 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 
 - LAY-5. A run record file name that already exists gets a numeric suffix: `<stamp>-2.json`,
   `<stamp>-3.json`, and so on. The file name without `.json` is the record's `id`.
+- LAY-6. A path is built only from an alias that matches the pattern of CFG-8 and a repository name
+  that is valid by GH-8. Anything else is refused as an internal error, so that no path can leave
+  its folder.
 
 ## 6. Reading GitHub
 
@@ -350,18 +354,37 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - GH-4. A failed read is a "rate-limit answer" when its status is 403 or 429 and its message
   contains `rate limit` (case-insensitive).
 - GH-5. Paged lists are read with `per_page=100&page=N`, starting at page 1, one request per
-  page, until a page holds fewer than 100 items.
+  page, until a page holds fewer than 100 items. `actions/variables`, where GitHub returns at most
+  30 items per page, is read with `per_page=30` until a page holds fewer than 30.
 - GH-6. A `gh api` invocation that runs longer than 60 seconds is ended and counts as a failed
   read with the message `timed out after 60 s`.
 - GH-7. The "error note" for a failed read is: `not permitted (403)` for status 403,
   `not found (404)` for status 404, `<message> (HTTP <status>)` for any other status, and
   `<message>` when the status is unknown.
+- GH-8. A repository name from GitHub is valid when it matches `^[A-Za-z0-9._-]+$` and is not `.`
+  or `..`; an `owner.login` is valid when it matches `^[A-Za-z0-9_-]+$`. A repository with an
+  invalid name or owner, in a listing or in a lookup, is skipped: it gets no action, and neither
+  does a manifest entry of the name it was listed or asked for under. The rest of the org is
+  handled as usual. It is reported as
+  `failed org <alias>: repository skipped: invalid name in GitHub's answer: "<name>"` (or
+  `invalid owner`), the value written as a JSON string of at most 120 characters, and leads to exit
+  code 1.
 
 ## 7. Scope
 
 - SCOPE-1. An org listing reads `orgs/{org}/repos?type=all&per_page=100&page=N` (GH-5). When
-  page 1 answers 404, the listing is read from `users/{org}/repos?type=all&per_page=100&page=N`
-  instead, keeping only repositories whose `owner.login` equals `{org}` case-insensitively.
+  page 1 answers 404, `{org}` is a user account, and the tool reads `user`, the authenticated
+  account (one request, at most once per run):
+  1. When its `login` equals `{org}` case-insensitively, the listing is read from
+     `user/repos?affiliation=owner&visibility=all&per_page=100&page=N`, which includes private
+     repositories.
+  2. Otherwise, also when `user` answers 403 or 404 (a token without a user) and that is not a
+     rate-limit answer, it is read from `users/{org}/repos?type=all&per_page=100&page=N`, which
+     holds public repositories only. `plan` says so (PLAN-6).
+  3. Any other failure of `user` makes the org unreadable (SCOPE-8): the public listing would make
+     private repositories look deleted.
+
+  In both listings only repositories whose `owner.login` equals `{org}` case-insensitively are kept.
 - SCOPE-2. From each repository object the tool uses: `name`, `full_name`, `owner.login`,
   `ssh_url`, `clone_url`, `default_branch`, `pushed_at`, `size` (KiB), `archived`, `fork`.
 - SCOPE-3. An individual lookup reads `repos/{org}/{name}` (one request). Status 404 means the
@@ -384,7 +407,7 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - SCOPE-7. The scope of an org therefore has two parts: repositories to mirror, and large
   repositories that are set aside.
 - SCOPE-8. An org is "unreadable" when its listing fails (any failure other than the 404 fallback
-  of SCOPE-1, or a 404 from both endpoints) or when any individual lookup fails with something
+  of SCOPE-1, or a 404 from the fallback too) or when any individual lookup fails with something
   other than 404. For an unreadable org no operation of any kind is planned: no clone, no fetch,
   no retirement, no manifest change. The failure is reported as `failed org <alias>: <error note>`
   and leads to exit code 1.
@@ -435,8 +458,8 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - PLAN-4. "Operations" are the actions `retire`, `clone` and `fetch`, ordered by alias, then by
   name, both compared case-insensitively.
 - PLAN-5. `mirror github plan` resolves the scope, builds the plan and prints it. It writes
-  nothing, takes no lock and creates no folder. Its exit code is 1 when an org is unreadable,
-  otherwise 0.
+  nothing, takes no lock and creates no folder. Its exit code is 1 when an org is unreadable
+  or an invalid repository was skipped (GH-8), otherwise 0.
 - PLAN-6. Plan output, per org in alias order, then totals:
 
   ```text
@@ -476,6 +499,10 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
      `    mass-retirement guard: 30 retirements would be held back (limit: 20, or 10% of 120 entries); sync --force-retire performs them`.
   7. An alias no longer in the config prints as `<alias> (removed from config)` with its
      `to retire` and `to drop` blocks.
+  8. An org read from the public listing of SCOPE-1 prints, below its first line,
+     `  note: <github> is another user's account; only its public repositories are visible`.
+  9. Skipped repositories (GH-8) are listed in a last block `failed`, printed only when not empty,
+     each as `repository skipped: ...`.
 - PLAN-7. The last line describes the metadata step, computed from the snapshots on disk without
   GitHub reads (BUD-9). When `[metadata] enabled` is `false` the line is
   `Metadata: not part of sync ([metadata] enabled = false)`.
@@ -514,9 +541,12 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - SYNC-8. Every `git` command runs with `GIT_TERMINAL_PROMPT=0`. When the environment has no
   `GIT_SSH_COMMAND`, git runs with `GIT_SSH_COMMAND=ssh -o BatchMode=yes`. A `GIT_SSH_COMMAND`
   that is already set is passed through unchanged. This makes a missing credential fail at once
-  instead of waiting for input.
-- SYNC-9. `git clone` and `git fetch` are ended after 3600 seconds and then count as failed with
-  the message `timed out after 3600 s`. Other git commands are ended after 120 seconds.
+  instead of waiting for input. The variables that point git at another repository (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_COMMON_DIR`, `GIT_NAMESPACE`) are removed from the environment of every `git` command.
+- SYNC-9. `git clone`, `git fetch`, `git checkout` and `git merge` are ended after 3600 seconds and
+  then count as failed with the message `timed out after 3600 s`. (In a blobless clone the last two
+  download file contents.) Other git commands are ended after 120 seconds.
 - SYNC-10. When `rate_sleep_seconds` is greater than 0, the start of each clone or fetch
   operation waits until at least that long has passed since the start of the previous one, across
   all workers.
@@ -529,12 +559,14 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   | `clone` setting | Command |
   | --- | --- |
   | `blobless` | `git clone --filter=blob:none <url> <tmp>` |
-  | `shallow` | `git clone --depth 1 <url> <tmp>` |
+  | `shallow` | `git clone --depth 1 --no-single-branch <url> <tmp>` |
   | `full` | `git clone <url> <tmp>` |
 
 - SYNC-13. Before cloning, a leftover `<tmp>` from an interrupted run is removed. After a
   successful clone `<tmp>` is renamed to `<root>/<alias>/<name>`. After a failed clone `<tmp>` is
-  removed. A clone therefore appears in its final place complete or not at all.
+  removed. A clone therefore appears in its final place complete or not at all. Before removing
+  `<tmp>` the tool checks that it lies, with links resolved, strictly inside `<root>/.github/tmp/`;
+  otherwise nothing is removed and the operation fails with `refusing to remove <tmp>: ...`.
 - SYNC-14. On success the entry gets `clone_mode` from the config, `cloned_at` and `last_fetch`
   set to the UTC time the operation started, `last_status` `cloned`, and an empty `last_error`.
   An empty repository clones successfully.
@@ -554,18 +586,30 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   repository) makes the operation fail with
   `path exists and is not a clone of <owner>/<name>`. The path is left untouched.
 - SYNC-18. Changing `transport` or `clone` in the config does not change clones already on disk.
+- SYNC-19. After every clone, before the rename, and before every `git fetch`, the tool reads
+  `git config --get-all remote.origin.fetch`. When `+refs/heads/*:refs/remotes/origin/*` is not
+  among the values, it is set with `git config --replace-all`. Without it a clone made for a single
+  branch, or from an empty repository, would never see a new default branch. Failure means `failed`.
 
 ### 9.4 Fetch
 
 - SYNC-20. A fetch of the clone at `<path>` with GitHub default branch `<D>` runs these steps
   (every git command as `git -C <path> ...`):
-  1. `git status --porcelain`. Any output means the clone is `dirty`: nothing else runs,
-     `last_error` is `<N> changed or untracked paths` where N is the number of output lines.
-  2. `git fetch --prune origin`, for every clone mode. Failure means `failed`.
-  3. `git rev-parse --verify --quiet refs/remotes/origin/<D>`. A non-zero exit means the
-     repository is empty: the fetch is complete and successful.
+  1. `git status --porcelain --ignored --untracked-files=normal`. Any output means the clone is
+     `dirty`: nothing else runs, `last_error` is `<N> changed, untracked or ignored paths` where N
+     is the number of output lines. Ignored files count because a fast-forward would overwrite
+     them. The last option overrides a `status.showUntrackedFiles = no` in the user's git config.
+  2. The refspec check of SYNC-19, then `git fetch --prune origin`, for every clone mode. Failure
+     means `failed`.
+  3. `git rev-parse --verify --quiet refs/remotes/origin/<D>`. On a non-zero exit,
+     `git for-each-ref --count=1 refs/remotes/origin/` tells whether origin has any branch. No
+     output means the repository is empty: the fetch is complete and successful. Otherwise it is
+     `failed` with `origin has no branch <D>, which GitHub names as the default branch`.
   4. `git symbolic-ref --short -q HEAD`. When the output differs from `<D>` (or the command
-     fails): `git checkout <D>`. Failure means `failed`.
+     fails), the default branch is checked out: `git checkout <D> --` when
+     `git rev-parse --verify --quiet refs/heads/<D>` succeeds, otherwise
+     `git checkout -b <D> --track origin/<D> --`. This works also when a tracked path has the same
+     name as the branch. Failure means `failed`.
   5. `git rev-parse --verify --quiet HEAD`. When HEAD does not resolve (a clone made while the
      repository was empty), go to step 7.
   6. `git merge-base --is-ancestor HEAD refs/remotes/origin/<D>`. Exit 1 means `diverged`:
@@ -581,7 +625,7 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   again on every later sync (FETCH-1).
 - SYNC-23. A failed git command gives `last_status` `failed` and `last_error` set to the last
   non-empty line of the command's stderr, at most 300 characters, or `git exited <code>` when
-  stderr is empty.
+  stderr is empty. Credentials in URLs are redacted first (SEC-6).
 - SYNC-24. A repository with action `up_to_date` runs no git command. Its entry gets
   `last_status` `up_to_date` and an empty `last_error` in step 6 of SYNC-1.
 
@@ -611,6 +655,8 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - RET-6. When the guard trips and `--force-retire` is not given, none of that org's retirements
   are performed. Sync prints
   `warning: <alias>: <R> retirements held back by the mass-retirement guard (limit: 20, or 10% of <E> entries). A short GitHub listing is the usual cause: check "gh auth status" and the token's SSO authorisation. Run "mirror github plan --org <alias>" to see them and "mirror github sync --force-retire" if they are intended.`
+  For an alias that is no longer in the config, ` --org <alias>` is left out: it would be refused
+  (CLI-6).
   It records `{"<alias>": R}` under `retirement_skipped` in the run record and carries on with
   everything else. This warning is shown even with `--quiet`.
 - RET-7. With `--force-retire` the guard is not applied.
@@ -650,6 +696,7 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   | diverged | `diverged <key>: <last_error>; left untouched` |
   | failed | `failed <action> <key>: <last_error>` with action `clone`, `fetch` or `retire` |
   | unreadable org | `failed org <alias>: <error note>` |
+  | skipped repository (GH-8) | `failed org <alias>: repository skipped: ...` |
 
   Repositories that are up to date print nothing.
 - OUT-2. Progress line of sync: `sync <done>/<total> (<percent>%), failed <F>, elapsed <time>, <action> <key>`,
@@ -670,7 +717,8 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - OUT-6. `--quiet` prints only the summary line on stdout. Warnings still go to stderr.
 - OUT-7. `--verbose` of sync adds, for each git command of the retire and git phases, the line
   `$ <command>` (arguments shell-quoted), its stdout and stderr lines indented by four spaces,
-  and `exit <code>`. For `gh` commands it adds only `$ <command>` and `exit <code>`.
+  and `exit <code>`. For `gh` commands it adds only `$ <command>` and `exit <code>`. Credentials
+  in URLs are redacted (SEC-6).
 - OUT-8. Summary line of sync:
   `sync done in <seconds> s: <counts>; GitHub requests <N> (metadata <M>); metadata: <metadata counts>; run record <path>`.
   `<counts>` lists the non-zero counts as `<status> <n>` joined by `, ` in this order: `cloned`,
@@ -744,6 +792,11 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - MAN-7. A new repository gets an entry with `last_status` `""` before its clone starts. After a
   failed clone the entry has `last_status` `failed` and `cloned_at` null, so the next plan gives
   it `clone` again.
+- MAN-8. An entry whose key is not `<alias>/<name>` with an alias valid by CFG-8 and a name valid by
+  GH-8 is skipped when the manifest is loaded, and is gone after the next save. `plan`, `sync`,
+  `metadata` and `mirror github status` print
+  `warning: manifest entry skipped: not an <alias>/<name> key: "<key>"`; the daemon and
+  `mirror status` skip it silently.
 
 ## 11. Run records
 
@@ -784,7 +837,8 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   interrupted while it reads the scope has no plan; all its counts are 0.
 - RUN-3. `github_requests` counts every request of the run, the metadata step's included.
 - RUN-4. `failures` lists, in this order: repositories that ended `failed` (message
-  `<action>: <last_error>`), unreadable orgs under their alias, and repositories whose metadata
+  `<action>: <last_error>`), unreadable orgs and repositories skipped for an invalid name (GH-8)
+  under the org's alias, and repositories whose metadata
   failed (message starting `metadata: `). When a rate limit stopped the metadata step, one more
   entry `{"name": "metadata", "message": "rate limit: <message>"}` is added.
 - RUN-5. `exit_status` is the exit code of the run (0 or 1).
@@ -978,7 +1032,7 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
 - SNAP-9. `actions` is `{"permissions": <object>, "variables": [<names>]}`. `permissions` is the
   answer of `R/actions/permissions` with `url` and `*_url` keys removed. `variables` holds the
   variable names, sorted; they are read with
-  `gh api R/actions/variables?per_page=100&page=N --jq '[.variables[].name]'`, so that variable
+  `gh api R/actions/variables?per_page=30&page=N --jq '[.variables[].name]'`, so that variable
   values never reach the tool (SEC-2). The two requests fail independently; their notes are
   recorded under `actions.permissions` and `actions.variables`.
 - SNAP-10. `webhooks`: `[{"id", "name", "active", "events", "url"}]` sorted by id, `events`
@@ -1188,6 +1242,9 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   commands and exit codes for `gh` (OUT-7, META-10), and no command output at all during
   metadata runs.
 - SEC-5. The tool stores no token and reads none. Authentication is entirely `gh`'s and `git`'s.
+- SEC-6. A remote URL can hold credentials (`https://user:token@host/...`). In every command and
+  every line of command output that `--verbose` prints, and in every error message taken from
+  `git`, the part between `://` and `@` of each URL is replaced with `<redacted>`.
 
 ## 15. Status
 

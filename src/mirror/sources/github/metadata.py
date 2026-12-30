@@ -24,7 +24,7 @@ from mirror.core.jsonio import read_json_or, write_json_atomic
 from mirror.core.lock import RunLock
 from mirror.core.progress import Reporter, metadata_progress_line
 from mirror.core.progressfile import ProgressFile
-from mirror.core.runner import Result, git_env, quote_command
+from mirror.core.runner import Result, git_env, quote_command, redact_urls
 from mirror.core.timeutil import utc_iso
 from mirror.sources.github import snapshot as snap
 from mirror.sources.github.api import ApiResponse, GitHub, error_note
@@ -42,6 +42,7 @@ _TICK_SECONDS = 1.0
 _NOT_CLONED = "not cloned"
 _NO_DEFAULT_BRANCH = "no default branch"
 _VARIABLE_NAMES = "[.variables[].name]"  # values never leave gh (SEC-2)
+_VARIABLES_PAGE_SIZE = 30  # the most GitHub returns for this list; others allow 100 (GH-5)
 _MALFORMED = (AttributeError, KeyError, TypeError, ValueError)
 
 # 404 answers that state a fact about the repository instead of failing (ERR-3).
@@ -233,7 +234,9 @@ def _read_full_sections(
     )
     variables, _ = section(
         "actions.variables",
-        reads.get_pages(f"{base}/actions/variables", jq=_VARIABLE_NAMES),
+        reads.get_pages(
+            f"{base}/actions/variables", jq=_VARIABLE_NAMES, page_size=_VARIABLES_PAGE_SIZE
+        ),
         lambda names: sorted(_typed(name, str) for name in names),
         old_actions.get("variables"),
     )
@@ -310,7 +313,7 @@ def _read_clone(ctx: Context, path: Path) -> tuple[dict[str, Any] | None, str | 
 
 def _unreadable(result: Result) -> str:
     lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
-    return f"unreadable: {lines[-1] if lines else f'git exited {result.returncode}'}"
+    return f"unreadable: {redact_urls(lines[-1]) if lines else f'git exited {result.returncode}'}"
 
 
 class _OrgProperties:
@@ -713,7 +716,7 @@ def metadata_command(ctx: Context, config: GitHubConfig, options: MetadataOption
             progress = ProgressFile(layout.progress_path, kind="metadata", ctx=ctx)
             try:
                 progress.start(phase="metadata")
-                manifest = Manifest.load(layout.manifest_path)
+                manifest = Manifest.load(layout.manifest_path, warn=ctx.warn)
                 if options.only is not None and not any(
                     key_matches(options.only, entry.key) for entry in manifest.entries(alias=org)
                 ):

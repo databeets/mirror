@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from mirror.core.errors import ManifestError
 from mirror.core.jsonio import read_json, write_json_atomic
 from mirror.core.timeutil import utc_iso
 from mirror.sources.github.layout import Layout
-from mirror.sources.github.types import split_key
+from mirror.sources.github.types import is_alias, is_repo_name, split_key
 
 SCHEMA_VERSION = 1
 STATUSES = (
@@ -99,9 +100,10 @@ class Manifest:
             self.put(entry)
 
     @classmethod
-    def load(cls, path: Path) -> Manifest:
+    def load(cls, path: Path, *, warn: Callable[[str], None] | None = None) -> Manifest:
+        """`warn` is told about each entry that is skipped because of its key (MAN-8)."""
         try:
-            return cls(path, _read_entries(path))
+            return cls(path, _read_entries(path, warn or (lambda text: None)))
         except FileNotFoundError:
             return cls(path)
         except OSError as exc:
@@ -152,7 +154,7 @@ class Manifest:
         return [found[lower] for lower in sorted(found)]
 
 
-def _read_entries(path: Path) -> dict[str, Entry]:
+def _read_entries(path: Path, warn: Callable[[str], None]) -> dict[str, Entry]:
     data = read_json(path)
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
@@ -164,6 +166,9 @@ def _read_entries(path: Path) -> dict[str, Entry]:
     entries: dict[str, Entry] = {}
     seen: set[str] = set()
     for key, value in repositories.items():
+        if not _is_safe_key(key):
+            warn(f"manifest entry skipped: not an <alias>/<name> key: {json.dumps(key)}")
+            continue
         alias, name = split_key(key)
         if not isinstance(value, dict):
             raise ValueError(f"{key}: not an object")
@@ -175,6 +180,14 @@ def _read_entries(path: Path) -> dict[str, Entry]:
         except ValueError as exc:
             raise ValueError(f"{key}: {exc}") from exc
     return entries
+
+
+def _is_safe_key(key: str) -> bool:
+    try:
+        alias, name = split_key(key)
+    except ValueError:
+        return False
+    return is_alias(alias) and is_repo_name(name)
 
 
 def has_clone(entry: Entry | None, layout: Layout) -> bool:

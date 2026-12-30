@@ -264,3 +264,39 @@ def test_cfg_9_plan_warns_about_a_roster(world):
     assert world.err == (
         "warning: [roster] path is set but rosters are not supported yet; ignored\n"
     )
+
+
+def test_scope_1_plan_notes_that_only_public_repositories_are_visible(world):
+    world.users.add("acme")
+    world.repo("acme/api")
+    note = "  note: acme is another user's account; only its public repositories are visible"
+    _, lines = show(world, ACME)
+    assert lines[:2] == ["acme (github acme, all-non-archived): 1 in scope", note]
+    world.viewer = "ACME"
+    _, lines = show(world, ACME)
+    assert lines.count(note) == 1  # from the first plan
+
+
+def test_gh_8_plan_shows_invalid_names_and_exits_1(world):
+    world.repo("acme/api")
+    world.repo("acme/evil", name="../../x")
+    code, lines = show(world, ACME)
+    assert code == 1
+    assert "    repository skipped: invalid name in GitHub's answer: \"../../x\"" in lines
+    assert any(line.startswith("Totals: to clone 1 ") for line in lines)
+
+
+def test_gh_8_a_clone_with_an_unusable_answer_is_not_retired(world, plan):
+    world.repo("acme/api", owner={"login": "not/valid"})
+    world.have("acme/api")
+    assert actions(plan()) == {}
+
+
+def test_man_8_plan_warns_about_a_skipped_entry(world):
+    world.have("acme/api")
+    text = world.manifest_path.read_text().replace('"acme/api": {', '"acme/..": {')
+    world.manifest_path.write_text(text)
+    assert show(world, ACME)[0] == 0
+    assert world.err == (
+        'warning: manifest entry skipped: not an <alias>/<name> key: "acme/.."\n'
+    )

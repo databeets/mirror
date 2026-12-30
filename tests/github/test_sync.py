@@ -25,6 +25,8 @@ from mirror.sources.github.types import MetadataOptions, MetadataResult
 
 ACME = '[orgs.acme]\ngithub = "acme"\nmode = "all-non-archived"\n'
 GIB = 1024 * 1024
+REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
+STATUS = "status --porcelain --ignored --untracked-files=normal"
 NOW = "2026-10-25T13:15:00Z"
 PUSHED_LATER = "2026-10-25T00:00:00Z"
 
@@ -84,7 +86,7 @@ def counts(record) -> dict[str, int]:
     ("mirror", "command"),
     [
         ("", ["--filter=blob:none", "git@github.com:acme/api.git"]),
-        ('clone = "shallow"', ["--depth", "1", "git@github.com:acme/api.git"]),
+        ('clone = "shallow"', ["--depth", "1", "--no-single-branch", "git@github.com:acme/api.git"]),
         ('clone = "full"\ntransport = "https"', ["https://github.com/acme/api.git"]),
     ],
 )
@@ -97,6 +99,96 @@ def test_sync_12_clone_commands(world, sync, mirror, command):
     assert call.timeout == 3600
     assert call.env["GIT_TERMINAL_PROMPT"] == "0"
     assert call.env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+
+
+@pytest.mark.parametrize(
+    "found", [fail(1), ok("+refs/heads/main:refs/remotes/origin/main\n")]
+)
+def test_sync_19_refspec_is_repaired_after_a_clone_and_before_a_fetch(world, sync, found):
+    world.repo("acme/new")
+    fetchable(world)
+    repair = f"config --replace-all remote.origin.fetch {REFSPEC}"
+    for key in ("acme/api", ".github/tmp/acme/new"):
+        world.git[key, "config --get-all remote.origin.fetch"] = found
+    assert sync() == 0
+    assert world.git_commands(".github/tmp/acme/new")[-1] == repair
+    commands = world.git_commands("acme/api")
+    assert commands[commands.index(repair) + 1] == "fetch --prune origin"
+
+
+def test_sync_19_clone_whose_refspec_cannot_be_set_fails(world, sync):
+    world.repo("acme/api")
+    world.git[".github/tmp/acme/api", "config"] = fail(4, "error: no config\n")
+    assert sync() == 1
+    assert world.entry("acme/api").last_error == "error: no config"
+    assert not (world.root / ".github" / "tmp" / "acme" / "api").exists()
+    assert not (world.root / "acme" / "api").exists()
+
+
+def test_gh_8_invalid_names_are_reported_and_touch_nothing(world, sync):
+    world.repo("acme/api")
+    world.repo("acme/evil", name="../../../acme")
+    mine = world.root / "acme" / "mine"
+    mine.mkdir(parents=True)
+    note = 'repository skipped: invalid name in GitHub\'s answer: "../../../acme"'
+    assert sync(dry_run=True) == 1
+    assert sync() == 1
+    assert mine.is_dir()
+    assert (world.root / "acme" / "api" / ".git").is_dir()
+    assert f"failed org acme: {note}" in world.out
+    (record,) = world.records()
+    assert record["failures"] == [{"name": "acme", "message": note}]
+    assert counts(record) == {"cloned": 1}
+
+
+def test_sync_13_nothing_outside_the_temporary_folder_is_removed(world):
+    layout = world.config().layout
+    outside = world.root / "acme" / "api"
+    outside.mkdir(parents=True)
+    (layout.tmp_dir / "link").parent.mkdir(parents=True)
+    (layout.tmp_dir / "link").symlink_to(world.root / "acme")
+    for path in (
+        outside,
+        layout.tmp_dir,
+        layout.tmp_dir / "..",
+        layout.tmp_dir / "x" / ".." / ".." / ".." / "acme",
+        layout.tmp_dir / "link" / "api",
+    ):
+        with pytest.raises(OSError, match="refusing to remove"):
+            sync_module._remove_tmp(layout, path)
+    assert outside.is_dir()
+    sync_module._remove_tmp(layout, layout.tmp_dir / "link")  # the link, not its target
+    assert outside.is_dir() and not (layout.tmp_dir / "link").exists()
+
+
+def test_sync_13_linked_temporary_folder_fails_the_clone(world, sync):
+    world.repo("acme/api")
+    victim = world.root.parent / "elsewhere" / "api"
+    victim.mkdir(parents=True)
+    (world.root / ".github" / "tmp").mkdir(parents=True)
+    (world.root / ".github" / "tmp" / "acme").symlink_to(victim.parent)
+    assert sync() == 1
+    assert victim.is_dir()
+    assert world.entry("acme/api").last_error.startswith("refusing to remove ")
+
+
+def test_man_8_sync_warns_and_drops_the_bad_entry(world, sync):
+    world.repo("acme/api")
+    world.have("acme/api")
+    text = world.manifest_path.read_text().replace('"acme/api": {', '"acme/..": {')
+    world.manifest_path.write_text(text)
+    assert sync(quiet=True) == 0
+    assert "warning: manifest entry skipped" in world.err
+    assert [entry.key for entry in world.manifest().entries()] == ["acme/api"]
+
+
+def test_sec_6_clone_error_shows_no_credentials(world, sync):
+    world.repo("acme/api")
+    url = "https://user:" + "t" * 300 + "@github.com/acme/api.git"
+    world.clone_result["api"] = fail(128, f"fatal: unable to access '{url}'\n")
+    assert sync() == 1
+    shown = "fatal: unable to access 'https://<redacted>@github.com/acme/api.git'"
+    assert world.entry("acme/api").last_error == shown
 
 
 def test_sync_13_and_14_successful_clone(world, sync):
@@ -258,7 +350,8 @@ def test_sync_20_and_21_fetch(world, sync):
     assert sync() == 0
     upstream = "refs/remotes/origin/main"
     assert world.git_commands("acme/api") == [
-        "status --porcelain",
+        STATUS,
+        "config --get-all remote.origin.fetch",
         "fetch --prune origin",
         f"rev-parse --verify --quiet {upstream}",
         "symbolic-ref --short -q HEAD",
@@ -267,7 +360,7 @@ def test_sync_20_and_21_fetch(world, sync):
         f"merge --ff-only {upstream}",
     ]
     timeouts = {c.args[3]: c.timeout for c in world.runner.calls_matching(["git", "-C"])}
-    assert (timeouts["fetch"], timeouts["merge"]) == (3600, 120)
+    assert (timeouts["fetch"], timeouts["merge"], timeouts["status"]) == (3600, 3600, 120)
     entry = world.entry("acme/api")
     assert (entry.last_status, entry.last_fetch) == ("fetched", NOW)
     assert "fetch acme/api" in world.out
@@ -276,8 +369,18 @@ def test_sync_20_and_21_fetch(world, sync):
 def test_sync_20_new_default_branch_is_checked_out(world, sync):
     fetchable(world, default_branch="trunk")
     assert sync() == 0
-    assert "checkout trunk" in world.git_commands("acme/api")
+    assert "checkout trunk --" in world.git_commands("acme/api")
+    (call,) = [c for c in world.runner.calls if "checkout" in c.args]
+    assert call.timeout == 3600
     assert world.entry("acme/api").default_branch == "trunk"
+
+
+def test_sync_20_new_default_branch_without_a_local_one_is_created(world, sync):
+    fetchable(world, default_branch="docs")
+    world.git["acme/api", "rev-parse --verify --quiet refs/heads/docs"] = fail(1)
+    assert sync() == 0
+    commands = world.git_commands("acme/api")
+    assert "checkout -b docs --track origin/docs --" in commands
 
 
 def test_man_6_failed_fetch_keeps_the_old_default_branch(world, sync):
@@ -306,9 +409,21 @@ def test_man_6_unselected_fetch_keeps_the_old_default_branch(world, sync):
 def test_sync_20_empty_repository_is_fetched(world, sync):
     fetchable(world)
     world.git["acme/api", "rev-parse --verify --quiet refs/"] = fail(1)
+    world.git["acme/api", "for-each-ref"] = ok()
     assert sync() == 0
-    assert world.git_commands("acme/api")[-1].startswith("rev-parse")
+    assert world.git_commands("acme/api")[-1].startswith("for-each-ref")
     assert world.entry("acme/api").last_status == "fetched"
+
+
+def test_sync_20_missing_default_branch_of_a_repository_with_branches_fails(world, sync):
+    fetchable(world, default_branch="trunk")
+    world.git["acme/api", "rev-parse --verify --quiet refs/"] = fail(1)
+    assert sync() == 1
+    entry = world.entry("acme/api")
+    assert (entry.last_status, entry.default_branch) == ("failed", "main")
+    assert entry.last_error == (
+        "origin has no branch trunk, which GitHub names as the default branch"
+    )
 
 
 def test_sync_20_unborn_head_goes_straight_to_the_merge(world, sync):
@@ -321,13 +436,16 @@ def test_sync_20_unborn_head_goes_straight_to_the_merge(world, sync):
 
 def test_sync_22_dirty_clone_is_left_untouched(world, sync):
     fetchable(world)
-    world.git["acme/api", "status"] = ok(" M a\n?? b\n")
+    world.git["acme/api", "status"] = ok(" M a\n?? b\n!! .env\n")
     assert sync() == 0
-    assert world.git_commands("acme/api") == ["status --porcelain"]
+    assert world.git_commands("acme/api") == [STATUS]
     entry = world.entry("acme/api")
-    assert (entry.last_status, entry.last_error) == ("dirty", "2 changed or untracked paths")
+    assert (entry.last_status, entry.last_error) == (
+        "dirty",
+        "3 changed, untracked or ignored paths",
+    )
     assert entry.last_fetch == "2026-10-24T00:00:00Z"
-    assert "dirty acme/api: 2 changed or untracked paths; left untouched" in world.out
+    assert "dirty acme/api: 3 changed, untracked or ignored paths; left untouched" in world.out
     world.git.clear()
     assert sync() == 0
     assert (world.entry("acme/api").last_status, world.entry("acme/api").last_error) == (
@@ -477,6 +595,12 @@ def test_ret_6_guard_holds_retirements_back(world, sync):
     (record,) = world.records()
     assert record["retirement_skipped"] == {"acme": 2}
     assert counts(record) == {"cloned": 1}
+
+
+def test_ret_6_advice_for_an_org_removed_from_the_config(world, sync):
+    world.have("gone/api")
+    assert sync() == 0
+    assert 'Run "mirror github plan" to see them' in world.err
 
 
 def test_ret_7_force_retire(world, sync):
@@ -825,6 +949,18 @@ def test_out_7_verbose_shows_git_output_but_never_that_of_gh(world, sync):
     assert f"$ git -C {path} fetch\nexit 0" in text  # SEC-4: the metadata step
     assert "ssh_url" not in text
     assert world.runner.trace is None
+
+
+def test_sec_6_verbose_shows_no_credentials(world, sync):
+    world.repo("acme/api", clone_url="https://me:hunter2@github.com/acme/api.git")
+    world.repo("acme/web")
+    (world.root / "acme" / "web" / ".git").mkdir(parents=True)
+    world.git["acme/web", "remote"] = ok("https://me:hunter2@github.com/acme/web\n")
+    sync(mirror='transport = "https"', verbose=True)
+    text = "\n".join(world.out)
+    assert "https://<redacted>@github.com/acme/api.git" in text
+    assert "    https://<redacted>@github.com/acme/web" in text
+    assert "hunter2" not in text
 
 
 def test_out_8_summary_line():

@@ -9,6 +9,7 @@ from mirror.sources.github.api import (
     ApiResponse,
     GitHub,
     GitHubError,
+    InvalidRepoError,
     check_git,
     error_note,
     list_org_repos,
@@ -161,7 +162,7 @@ USER = "users/acme/repos?type=all&per_page=100&page="
 
 def test_scope_1_and_2_org_listing(runner, github):
     runner.on_gh_api(ORG + "1", [repo("api", pushed_at=None, default_branch=None, size=7)])
-    (info,) = list_org_repos(github, "acme")
+    (info,) = list_org_repos(github, "acme").repos
     assert (info.name, info.full_name, info.owner) == ("api", "acme/api", "acme")
     assert (info.pushed_at, info.default_branch, info.size_kb) == (None, "", 7)
     assert info.ssh_url == "git@github.com:acme/api.git"
@@ -169,10 +170,77 @@ def test_scope_1_and_2_org_listing(runner, github):
 
 
 def test_scope_1_user_fallback_keeps_only_owned(runner, github):
+    runner.on_gh_api("user", {"login": "me"})
     runner.on_gh_api(ORG + "1", status=404, message="Not Found")
     runner.on_gh_api(USER + "1", [repo("a", "Acme"), repo("b", "other")])
-    assert [info.name for info in list_org_repos(github, "acme")] == ["a"]
-    assert github.requests == 2
+    listing = list_org_repos(github, "acme")
+    assert [info.name for info in listing.repos] == ["a"]
+    assert listing.public_only
+    assert paths(runner) == [ORG + "1", "user", USER + "1"]
+
+
+OWN = "user/repos?affiliation=owner&visibility=all&per_page=100&page="
+
+
+def test_scope_1_own_account_lists_private_repositories_too(runner, github):
+    runner.on_gh_api("user", {"login": "Acme"})
+    for login in ("acme", "other"):
+        runner.on_gh_api(f"orgs/{login}/repos?type=all&per_page=100&page=1", status=404)
+    runner.on_gh_api("users/other/repos?type=all&per_page=100&page=1", [])
+    runner.on_gh_api(OWN + "1", [repo("secret", "Acme")])
+    listing = list_org_repos(github, "acme")
+    assert ([info.name for info in listing.repos], listing.public_only) == (["secret"], False)
+    assert list_org_repos(github, "other").public_only
+    assert paths(runner).count("user") == 1
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_scope_1_token_without_a_user_reads_the_public_listing(runner, github, status):
+    runner.on_gh_api("user", status=status, message="Resource not accessible by integration")
+    runner.on_gh_api(ORG + "1", status=404, message="Not Found")
+    runner.on_gh_api(USER + "1", [repo("a")])
+    assert list_org_repos(github, "acme").public_only
+
+
+@pytest.mark.parametrize(
+    ("status", "message"), [(502, "Server Error"), (403, "API rate limit exceeded")]
+)
+def test_scope_1_failed_user_read_fails_the_listing(runner, github, status, message):
+    """The public listing instead would make private clones look deleted."""
+    runner.on_gh_api("user", status=status, message=message)
+    runner.on_gh_api(ORG + "1", status=404, message="Not Found")
+    with pytest.raises(GitHubError):
+        list_org_repos(github, "acme")
+    assert paths(runner) == [ORG + "1", "user"]
+
+
+BAD_NAMES = ["../../../acme", "..", ".", "", "a/b", "a\n", "a b", "/etc"]
+
+
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_gh_8_invalid_names_are_skipped_and_noted(runner, github, name):
+    runner.on_gh_api(ORG + "1", [repo("api"), repo(name), repo(".github")])
+    listing = list_org_repos(github, "acme")
+    assert [info.name for info in listing.repos] == ["api", ".github"]
+    (invalid,) = listing.invalid
+    assert "invalid name in GitHub's answer" in invalid.note
+    assert "\n" not in invalid.note
+    runner.on_gh_api("repos/acme/api", repo(name))
+    with pytest.raises(InvalidRepoError):
+        lookup_repo(github, "acme", "api")
+
+
+def test_gh_8_invalid_owner(runner, github):
+    runner.on_gh_api(ORG + "1", [repo("api", "../acme")])
+    listing = list_org_repos(github, "acme")
+    assert listing.repos == []
+    assert listing.invalid[0].note.endswith('invalid owner in GitHub\'s answer: "../acme"')
+
+
+def test_gh_5_page_size_decides_which_page_is_the_last(runner, github):
+    runner.on_gh_api("v?per_page=30&page=1", list(range(30)))
+    runner.on_gh_api("v?per_page=30&page=2", [30])
+    assert github.get_pages("v", page_size=30).data == list(range(31))
 
 
 def test_scope_1_only_a_404_on_page_1_falls_back(runner, github):
@@ -185,6 +253,7 @@ def test_scope_1_only_a_404_on_page_1_falls_back(runner, github):
 
 @pytest.mark.parametrize(("status", "note"), [(404, "not found (404)"), (403, "not permitted (403)")])
 def test_scope_8_listing_failures(runner, github, status, note):
+    runner.on_gh_api("user", {"login": "me"})
     runner.on_gh_api(ORG + "1", status=status, message="x")
     runner.on_gh_api(USER + "1", status=404, message="x")
     with pytest.raises(GitHubError) as caught:

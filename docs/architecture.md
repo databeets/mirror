@@ -186,7 +186,8 @@ RC_TIMEOUT = 124       # ended by timeout; stderr is "timed out after <N> s"
 def git_env(ctx: Context) -> dict[str, str]: ...
     # copy of ctx.environ plus GIT_TERMINAL_PROMPT=0 and the default GIT_SSH_COMMAND (SYNC-8)
 
-def quote_command(args: Sequence[str]) -> str: ...   # shlex.join
+def redact_urls(text: str) -> str: ...               # SEC-6: hides user:password@ in every URL
+def quote_command(args: Sequence[str]) -> str: ...   # for display: redact_urls, then shlex.join
 ```
 
 Rules: every call site passes `env=dict(ctx.environ)` or `env=git_env(ctx)` explicitly, so the
@@ -252,7 +253,7 @@ def read_json(path: Path) -> Any: ...
 def read_json_or(path: Path, default: Any) -> Any: ...   # default when missing or invalid
 def write_json_atomic(path: Path, data: Any) -> None: ...
     # creates parent folders; temp file "<name>.tmp.<pid>.<thread id>" in the same folder;
-    # indent=2, sort_keys=True, ensure_ascii=False, trailing newline; os.replace
+    # indent=2, sort_keys=True, ensure_ascii=False, trailing newline; fsync, os.replace, fsync of the folder
 def write_text_atomic(path: Path, text: str) -> None: ...
 ```
 
@@ -632,7 +633,9 @@ class Layout:
     def org_dir(self, alias: str) -> Path: ...
     def clone_path(self, alias: str, name: str) -> Path: ...
     def tmp_clone_path(self, alias: str, name: str) -> Path: ...
+    def retired_path(self, alias: str, name: str) -> Path: ...
     def snapshot_path(self, alias: str, name: str) -> Path: ...
+        # the methods that take an alias raise ValueError for an unsafe alias or name (LAY-6)
     def new_run_record_path(self, started: datetime, *, kind: str) -> Path: ...
         # kind "sync" or "metadata"; applies the suffix rule of LAY-5
     def ensure(self) -> None: ...           # creates root and state folder, writes README.md once
@@ -679,6 +682,13 @@ class MetadataPlanLine(Protocol):
     def __call__(self, ctx: Context, config: GitHubConfig, keys: Sequence[str]) -> str: ...
         # the last line of the plan output (PLAN-7, BUD-9) for the candidate keys
 
+ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+REPO_NAME_PATTERN = r"^[A-Za-z0-9._-]+$"
+LOGIN_PATTERN = r"^[A-Za-z0-9-]+$"
+
+def is_alias(text: str) -> bool: ...                  # CFG-8
+def is_repo_name(text: str) -> bool: ...              # GH-8; False for "." and ".."
+def is_login(text: str) -> bool: ...                  # GH-8
 def key_matches(only: str, key: str) -> bool: ...     # CLI-7: "name" or "alias/name", case-insensitive
 def split_key(key: str) -> tuple[str, str]: ...       # "acme/api" -> ("acme", "api")
 ```
@@ -687,7 +697,6 @@ def split_key(key: str) -> tuple[str, str]: ...       # "acme/api" -> ("acme", "
 
 ```python
 CONFIG_FILE_NAME = "mirror-github.toml"
-ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
 @dataclass(frozen=True)
 class OrgConfig:
@@ -757,10 +766,11 @@ class GitHub:
     def requests(self) -> int: ...                       # invocations so far
     def get(self, path: str, *, jq: str | None = None) -> ApiResponse: ...     # one request
     def get_pages(self, path: str, *, jq: str | None = None,
-                  items: str | None = None) -> ApiResponse: ...
-        # GH-5: appends per_page=100&page=N; concatenates the pages into data (a list);
+                  items: str | None = None, page_size: int = 100) -> ApiResponse: ...
+        # GH-5: appends per_page=<page_size>&page=N; concatenates the pages into data (a list);
         # `items` names the list inside each page object ("environments"); stops at the first
         # failed page and returns that failure
+    def user(self) -> ApiResponse: ...                   # `user`, read once per GitHub object
     def check_auth(self) -> None: ...                    # GH-1; raises ToolError; not counted
 
 @dataclass(frozen=True)
@@ -776,11 +786,23 @@ class RepoInfo:
     archived: bool
     fork: bool
 
-def repo_info(obj: Mapping[str, Any]) -> RepoInfo: ...
+class InvalidRepoError(Exception):                       # GH-8
+    name: str
+    owner: str
+    note: str                                            # "repository skipped: invalid name ..."
+
+@dataclass(frozen=True)
+class OrgListing:
+    repos: list[RepoInfo]
+    invalid: list[InvalidRepoError]
+    public_only: bool = False                            # read from users/{org}/repos
+
+def repo_info(obj: Mapping[str, Any]) -> RepoInfo: ...   # raises InvalidRepoError
 def error_note(response: ApiResponse) -> str: ...        # GH-7
-def list_org_repos(github: GitHub, org: str) -> list[RepoInfo]: ...     # SCOPE-1; raises GitHubError
+def list_org_repos(github: GitHub, org: str) -> OrgListing: ...         # SCOPE-1; raises GitHubError
 def lookup_repo(github: GitHub, org: str, name: str) -> RepoInfo | None: ...
     # SCOPE-3 without the owner check: None for 404; raises GitHubError for other failures
+    # and InvalidRepoError
 def check_git(ctx: Context) -> None: ...                 # raises ToolError when git is missing
 ```
 
@@ -826,7 +848,8 @@ class Manifest:
     def __init__(self, path: Path, entries: Mapping[str, Entry] | None = None) -> None: ...
     path: Path
     @classmethod
-    def load(cls, path: Path) -> Manifest: ...          # empty when missing; raises ManifestError
+    def load(cls, path: Path, *, warn: Callable[[str], None] | None = None) -> Manifest: ...
+        # empty when missing; raises ManifestError; tells warn about skipped entries (MAN-8)
     def save(self, now: datetime) -> None: ...          # MAN-1, atomic
     def get(self, key: str) -> Entry | None: ...        # case-insensitive; the stored object, not a copy
     def put(self, entry: Entry) -> None: ...            # replaces an entry with the same key, case-insensitively
@@ -863,6 +886,8 @@ class OrgScope:
     listing: dict[str, RepoInfo] = field(default_factory=dict)      # lower-case name -> every listed repo
     not_on_github: list[tuple[str, str]] = field(default_factory=list)   # (name, note or "")
     renamed: list[tuple[str, str]] = field(default_factory=list)         # (asked, answered)
+    invalid: dict[str, str] = field(default_factory=dict)                # lower-case name -> note (GH-8)
+    public_only: bool = False                                            # SCOPE-1
 
 def resolve_org(github: GitHub, org: OrgConfig, *, size_cap_mb: int) -> OrgScope: ...   # SCOPE-6, never raises
 def resolve_scope(github: GitHub, config: GitHubConfig, *,
@@ -947,7 +972,8 @@ is null).
 
 ```python
 def source_status(ctx: Context, config_path: Path | None, *, disk: DiskMeter,
-                  org: str | None = None) -> dict[str, Any]: ...       # STAT-3..8
+                  org: str | None = None,
+                  warn: Callable[[str], None] | None = None) -> dict[str, Any]: ...   # STAT-3..8
 def render_status(status: Mapping[str, Any]) -> list[str]: ...         # STAT-9, STAT-11 one-liners
 def list_runs(layout: Layout, *, limit: int, kind: str | None = None) -> list[dict[str, Any]]: ...  # API-14
 def get_run(layout: Layout, run_id: str) -> dict[str, Any] | None: ... # API-15, validates the id

@@ -10,6 +10,7 @@ from mirror.core.timeutil import format_size_kib, parse_utc
 from mirror.sources.github.api import (
     GitHub,
     GitHubError,
+    InvalidRepoError,
     RepoInfo,
     list_org_repos,
     lookup_repo,
@@ -46,6 +47,8 @@ class OrgScope:
     listing: dict[str, RepoInfo] = field(default_factory=dict)  # by lower-case name
     not_on_github: list[tuple[str, str]] = field(default_factory=list)  # (name, note or "")
     renamed: list[tuple[str, str]] = field(default_factory=list)  # (asked, answered)
+    invalid: dict[str, str] = field(default_factory=dict)  # lower-case name -> note (GH-8)
+    public_only: bool = False  # the listing holds only the public repositories (SCOPE-1)
 
 
 def resolve_org(github: GitHub, org: OrgConfig, *, size_cap_mb: int) -> OrgScope:
@@ -65,10 +68,13 @@ def resolve_org(github: GitHub, org: OrgConfig, *, size_cap_mb: int) -> OrgScope
 
 
 def _find_repos(github: GitHub, org: OrgConfig, scope: OrgScope) -> dict[str, RepoInfo]:
-    """The base set plus `include`; fills the scope's listing, not_on_github and renamed."""
+    """The base set plus `include`; fills the scope's other fields."""
     found: dict[str, RepoInfo] = {}
     if org.mode == "all-non-archived":
-        scope.listing = {repo.name.lower(): repo for repo in list_org_repos(github, org.github)}
+        answer = list_org_repos(github, org.github)
+        scope.listing = {repo.name.lower(): repo for repo in answer.repos}
+        scope.invalid = {exc.name.lower(): exc.note for exc in answer.invalid}
+        scope.public_only = answer.public_only
         found = {
             name: repo
             for name, repo in scope.listing.items()
@@ -80,7 +86,11 @@ def _find_repos(github: GitHub, org: OrgConfig, scope: OrgScope) -> dict[str, Re
     for asked in asked_names.values():
         info = scope.listing.get(asked.lower())
         if info is None:
-            info = lookup_repo(github, org.github, asked)
+            try:
+                info = lookup_repo(github, org.github, asked)
+            except InvalidRepoError as exc:
+                scope.invalid[asked.lower()] = exc.note
+                continue
             if info is None:
                 scope.not_on_github.append((asked, ""))
                 continue
@@ -296,6 +306,8 @@ def _items_out_of_scope(
         cloned = has_clone(entry, config.layout)
         if repo is not None and not (repo.large and cloned):
             continue
+        if scope and repo is None and name in scope.invalid:
+            continue  # GitHub's answer about it was unusable, which is no reason to retire it
         listed = repo.info if repo else scope.listing.get(name) if scope else None
         reason = out_of_scope_reason(entry, config, scope) if cloned else ""
         action = "retire" if cloned else "drop"
@@ -348,6 +360,11 @@ def _render_org(org: OrgPlan, config: GitHubConfig, verbose: bool) -> list[str]:
         if not scope.readable:
             return [f"{head}: unreadable: {scope.error}"]
         lines.append(f"{head}: {len(scope.repos)} in scope")
+        if scope.public_only:
+            lines.append(
+                f"  note: {scope.org} is another user's account; only its public repositories "
+                "are visible"
+            )
         for title, action in (
             ("to clone", "clone"),
             ("to fetch", "fetch"),
@@ -373,6 +390,7 @@ def _render_org(org: OrgPlan, config: GitHubConfig, verbose: bool) -> list[str]:
             (f"{name} ({note})" if note else name for name, note in scope.not_on_github),
         )
         block("renamed", (f"{asked} -> {answered}" for asked, answered in scope.renamed))
+        block("failed", scope.invalid.values())
     return lines
 
 

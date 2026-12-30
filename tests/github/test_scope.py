@@ -121,7 +121,21 @@ def test_scope_4_rename_and_spelling_are_reported(world, resolve):
 def test_scope_1_user_account(world, resolve):
     world.users.add("acme")
     world.repo("acme/api")
-    assert names(resolve()) == ["api"]
+    world.repo("acme/secret", private=True)
+    scope = resolve()
+    assert (names(scope), scope.public_only) == (["api"], True)
+    world.viewer = "acme"
+    scope = resolve()
+    assert (names(scope), scope.public_only) == (["api", "secret"], False)
+
+
+def test_gh_8_invalid_names_never_enter_the_scope(world, resolve):
+    world.repo("acme/api")
+    world.repo("acme/evil", name="../../x")
+    scope = resolve()
+    assert (names(scope), list(scope.invalid), scope.readable) == (["api"], ["../../x"], True)
+    scope = resolve(mode="explicit", include=["api", "evil"])
+    assert (names(scope), list(scope.invalid), scope.readable) == (["api"], ["evil"], True)
 
 
 @pytest.mark.parametrize(

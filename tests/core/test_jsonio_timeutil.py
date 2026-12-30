@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -91,3 +93,31 @@ def test_read_json_errors(tmp_path):
         with pytest.raises(ValueError, match="x.json"):
             read_json(path)
         assert read_json_or(path, None) is None
+
+
+def test_gen_9_content_is_flushed_before_the_rename_and_the_folder_after(tmp_path, monkeypatch):
+    events = []
+    fsync, replace = os.fsync, os.replace
+
+    def record_fsync(descriptor):
+        folder = stat.S_ISDIR(os.fstat(descriptor).st_mode)
+        events.append("folder" if folder else f"file of {os.fstat(descriptor).st_size}")
+        fsync(descriptor)
+
+    monkeypatch.setattr("os.fsync", record_fsync)
+    monkeypatch.setattr("os.replace", lambda *args: (events.append("rename"), replace(*args)))
+    write_text_atomic(tmp_path / "x", "text")
+    assert events == ["file of 4", "rename", "folder"]
+
+
+def test_gen_9_a_folder_that_cannot_be_flushed_is_no_error(tmp_path, monkeypatch):
+    fsync = os.fsync
+
+    def files_only(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("not supported")
+        fsync(descriptor)
+
+    monkeypatch.setattr("os.fsync", files_only)
+    write_text_atomic(tmp_path / "x", "text")
+    assert (tmp_path / "x").read_text() == "text"

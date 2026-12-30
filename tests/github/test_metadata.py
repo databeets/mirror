@@ -25,6 +25,7 @@ from mirror.sources.github.types import MetadataOptions, MetadataResult
 
 VARIABLES_JQ = "[.variables[].name]"
 PAGE = "per_page=100&page=1"
+VARIABLES_PAGE = "per_page=30&page=1"
 
 
 class World:
@@ -70,7 +71,7 @@ class World:
         on(f"{base}/teams?{PAGE}", [{"slug": "web", "name": "Web", "permission": "push",
                                      "permissions": {"push": True}}])
         on(f"{base}/actions/permissions", {"enabled": True, "selected_actions_url": "u"})
-        on(f"{base}/actions/variables?{PAGE}", ["B", "A"])
+        on(f"{base}/actions/variables?{VARIABLES_PAGE}", ["B", "A"])
         on(f"{base}/environments?{PAGE}", {"environments": [{"name": "prod"}, {"name": "dev"}]})
         on(f"{base}/collaborators?affiliation=direct&{PAGE}", [{"login": "a", "role_name": "r"}])
         on(f"{base}/hooks?{PAGE}", [])
@@ -414,9 +415,40 @@ def test_sec_2_variables_are_read_by_name_only(world):
     world.take(entry, tier="full")
     calls = [c.args for c in world.runner.calls if "variables" in " ".join(c.args)]
     assert calls == [
-        ("gh", "api", f"repos/acme/web/actions/variables?{PAGE}", "--jq", VARIABLES_JQ)
+        ("gh", "api", f"repos/acme/web/actions/variables?{VARIABLES_PAGE}", "--jq", VARIABLES_JQ)
     ]
     assert not any("secrets" in path for path in world.paths)
+
+
+def test_snap_9_more_variables_than_one_page_holds(world):
+    entry = world.add("acme/web")
+    names = [f"V{number:02}" for number in range(31)]
+    base = "repos/acme/web/actions/variables?per_page=30&page="
+    world.runner.on_gh_api(base + "1", names[:30])
+    world.runner.on_gh_api(base + "2", names[30:])
+    assert world.take(entry, tier="full")["actions"]["variables"] == names
+
+
+def test_sec_6_clone_error_shows_no_credentials(world):
+    entry = world.add("acme/web", cloned=True)
+    path = str(world.layout.clone_path("acme", "web"))
+    world.runner.on(
+        ["git", "-C", path, "ls-tree", "-r", "--name-only", "HEAD"],
+        fail(128, "fatal: cannot read https://user:token@host/x\n"),
+    )
+    note = world.take(entry)["snapshot"]["errors"]["clone"]
+    assert note == "unreadable: fatal: cannot read https://<redacted>@host/x"
+
+
+def test_man_8_metadata_warns_about_a_skipped_entry(world):
+    world.add("acme/web")
+    world.manifest.save(world.clock.now())
+    path = world.layout.manifest_path
+    data = read_json(path)
+    data["repositories"]["../x"] = data["repositories"]["acme/web"]
+    write_json_atomic(path, data)
+    assert metadata.metadata_command(world.ctx, world.config, MetadataOptions()) == 0
+    assert "warning: manifest entry skipped" in world.ctx.stderr.getvalue()
 
 
 def test_meta_12_core_run_drops_full_sections(world):
@@ -495,7 +527,7 @@ def test_err_3_and_4_protection_answers(world, status, message, note, kept, prot
         ("properties/values", "custom_properties"),
         ("codeowners/errors", "codeowners_errors"),
         ("actions/permissions", "actions.permissions"),
-        (f"actions/variables?{PAGE}", "actions.variables"),
+        (f"actions/variables?{VARIABLES_PAGE}", "actions.variables"),
     ],
 )
 def test_err_1_failed_section_keeps_its_previous_value(world, path, section):

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mirror.core.jsonio import write_text_atomic
 from mirror.core.timeutil import utc_stamp
+from mirror.sources.github.types import is_alias, is_repo_name
 
 STATE_DIR_NAME = ".github"
 RETIRED_DIR_NAME = "_retired"
@@ -23,8 +24,23 @@ This folder is maintained by the `mirror` tool. It is a read-only cache for sear
 """
 
 
+def _alias(alias: str) -> str:
+    if not is_alias(alias):
+        raise ValueError(f"not usable as an alias in a path: {alias!r}")
+    return alias
+
+
+def _name(name: str) -> str:
+    if not is_repo_name(name):
+        raise ValueError(f"not usable as a repository name in a path: {name!r}")
+    return name
+
+
 @dataclass(frozen=True)
 class Layout:
+    """The methods that take an alias or a name raise ValueError for one that is not a single
+    safe path component (LAY-6)."""
+
     root: Path
 
     @property
@@ -68,16 +84,19 @@ class Layout:
         return self.root / "README.md"
 
     def org_dir(self, alias: str) -> Path:
-        return self.root / alias
+        return self.root / _alias(alias)
 
     def clone_path(self, alias: str, name: str) -> Path:
-        return self.root / alias / name
+        return self.root / _alias(alias) / _name(name)
 
     def tmp_clone_path(self, alias: str, name: str) -> Path:
-        return self.tmp_dir / alias / name
+        return self.tmp_dir / _alias(alias) / _name(name)
+
+    def retired_path(self, alias: str, name: str) -> Path:
+        return self.retired_dir / _alias(alias) / _name(name)
 
     def snapshot_path(self, alias: str, name: str) -> Path:
-        return self.metadata_dir / alias / f"{name}.json"
+        return self.metadata_dir / _alias(alias) / f"{_name(name)}.json"
 
     def new_run_record_path(self, started: datetime, *, kind: str) -> Path:
         """A path not in use yet, for kind "sync" or "metadata" (LAY-5)."""

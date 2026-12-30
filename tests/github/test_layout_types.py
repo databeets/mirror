@@ -65,3 +65,30 @@ def test_split_key():
     for bad in ("acme", "/api", "acme/", "a/b/c"):
         with pytest.raises(ValueError):
             split_key(bad)
+
+
+BAD_COMPONENTS = ["", ".", "..", "../x", "a/b", "/etc", "a\n", "a\0", "a b"]
+
+
+@pytest.mark.parametrize("bad", BAD_COMPONENTS)
+def test_lay_6_paths_are_refused_for_unsafe_components(bad):
+    layout = Layout(Path("/r"))
+    with pytest.raises(ValueError):
+        layout.org_dir(bad)
+    for build in (
+        layout.clone_path,
+        layout.tmp_clone_path,
+        layout.retired_path,
+        layout.snapshot_path,
+    ):
+        with pytest.raises(ValueError):
+            build("acme", bad)
+        with pytest.raises(ValueError):
+            build(bad, "api")
+
+
+def test_lay_6_the_tools_own_folders_are_not_aliases():
+    for own in (".github", "_retired"):
+        with pytest.raises(ValueError):
+            Layout(Path("/r")).clone_path(own, "tmp")
+    assert Layout(Path("/r")).clone_path("acme", ".github") == Path("/r/acme/.github")

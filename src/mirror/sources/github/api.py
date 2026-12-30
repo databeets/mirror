@@ -13,6 +13,7 @@ from urllib.parse import quote
 from mirror.core.context import Context
 from mirror.core.errors import ToolError
 from mirror.core.runner import RC_NOT_FOUND, Result, git_env
+from mirror.sources.github.types import is_login, is_repo_name
 
 _PAGE_SIZE = 100
 _ERROR_LINE = re.compile(r"^gh: (.*) \(HTTP ([0-9]{3})\)\s*$", re.MULTILINE)
@@ -36,6 +37,22 @@ class GitHubError(Exception):
         self.response = response
 
 
+class InvalidRepoError(Exception):
+    """GitHub answered with a repository whose name or owner must not be used (GH-8)."""
+
+    def __init__(self, name: Any, owner: Any) -> None:
+        self.name = name if isinstance(name, str) else ""
+        self.owner = owner if isinstance(owner, str) else ""
+        if is_repo_name(self.name):
+            what, value = "owner", owner
+        else:
+            what, value = "name", name
+        # JSON quoting, so that control characters cannot reach the terminal.
+        shown = json.dumps(value)[:120]
+        self.note = f"repository skipped: invalid {what} in GitHub's answer: {shown}"
+        super().__init__(self.note)
+
+
 class GitHub:
     """Counts and performs `gh api` reads. Thread-safe."""
 
@@ -44,6 +61,7 @@ class GitHub:
         self._timeout = timeout
         self._requests = 0
         self._lock = threading.Lock()
+        self._user: ApiResponse | None = None
 
     @property
     def requests(self) -> int:
@@ -60,9 +78,21 @@ class GitHub:
         return _response(result)
 
     def get_pages(
-        self, path: str, *, jq: str | None = None, items: str | None = None
+        self,
+        path: str,
+        *,
+        jq: str | None = None,
+        items: str | None = None,
+        page_size: int = _PAGE_SIZE,
     ) -> ApiResponse:
-        return self._read_pages(path, jq=jq, items=items)[0]
+        """`page_size` must not be more than the endpoint allows: a short page is the last."""
+        return self._read_pages(path, jq=jq, items=items, page_size=page_size)[0]
+
+    def user(self) -> ApiResponse:
+        """The authenticated account. Read once; one run resolves its orgs in one thread."""
+        if self._user is None:
+            self._user = self.get("user")
+        return self._user
 
     def check_auth(self) -> None:
         result = self._ctx.runner.run(
@@ -74,16 +104,19 @@ class GitHub:
             raise ToolError('gh is not authenticated: run "gh auth status" and "gh auth login"')
 
     def _read_pages(
-        self, path: str, *, jq: str | None = None, items: str | None = None
+        self,
+        path: str,
+        *,
+        jq: str | None = None,
+        items: str | None = None,
+        page_size: int = _PAGE_SIZE,
     ) -> tuple[ApiResponse, int]:
         """The answer of `get_pages` and the number of the last page read."""
         separator = "&" if "?" in path else "?"
         collected: list[Any] = []
         page = 1
         while True:
-            response = self.get(
-                f"{path}{separator}per_page={_PAGE_SIZE}&page={page}", jq=jq
-            )
+            response = self.get(f"{path}{separator}per_page={page_size}&page={page}", jq=jq)
             if not response.ok:
                 return response, page
             found = response.data
@@ -92,7 +125,7 @@ class GitHub:
             if not isinstance(found, list):
                 return _failure(None, "unexpected answer: not a list"), page
             collected += found
-            if len(found) < _PAGE_SIZE:
+            if len(found) < page_size:
                 return ApiResponse(True, 200, collected, "", False), page
             page += 1
 
@@ -132,10 +165,14 @@ class RepoInfo:
 
 
 def repo_info(obj: Mapping[str, Any]) -> RepoInfo:
+    """Raises InvalidRepoError for a name or an owner that GitHub cannot have (GH-8)."""
+    name, owner = obj["name"], obj["owner"]["login"]
+    if not (is_repo_name(name) and is_login(owner)):
+        raise InvalidRepoError(name, owner)
     return RepoInfo(
-        name=obj["name"],
+        name=name,
         full_name=obj["full_name"],
-        owner=obj["owner"]["login"],
+        owner=owner,
         ssh_url=obj.get("ssh_url") or "",
         clone_url=obj.get("clone_url") or "",
         default_branch=obj.get("default_branch") or "",
@@ -167,23 +204,54 @@ def _parse_repo(obj: Any) -> RepoInfo:
         raise _error(_failure(None, "unexpected answer: not a repository")) from None
 
 
-def list_org_repos(github: GitHub, org: str) -> list[RepoInfo]:
+@dataclass(frozen=True)
+class OrgListing:
+    repos: list[RepoInfo]
+    invalid: list[InvalidRepoError]  # skipped (GH-8)
+    public_only: bool = False  # another user's account: GitHub lists its public repositories only
+
+
+def list_org_repos(github: GitHub, org: str) -> OrgListing:
     """The repositories of an organisation, or else of a user (SCOPE-1)."""
     login = quote(org, safe="")
     response, page = github._read_pages(f"orgs/{login}/repos?type=all")
     is_user = response.status == 404 and page == 1
-    if is_user:
+    is_self = is_user and _is_authenticated_user(github, org)
+    if is_self:
+        response = github.get_pages("user/repos?affiliation=owner&visibility=all")
+    elif is_user:
         response = github.get_pages(f"users/{login}/repos?type=all")
     if not response.ok:
         raise _error(response)
-    repos = [_parse_repo(obj) for obj in response.data]
-    if is_user:
-        repos = [repo for repo in repos if repo.owner.lower() == org.lower()]
-    return repos
+    repos: list[RepoInfo] = []
+    invalid: list[InvalidRepoError] = []
+    for obj in response.data:
+        try:
+            repo = _parse_repo(obj)
+        except InvalidRepoError as exc:
+            if not is_user or exc.owner.lower() == org.lower():
+                invalid.append(exc)
+            continue
+        if not is_user or repo.owner.lower() == org.lower():
+            repos.append(repo)
+    return OrgListing(repos, invalid, public_only=is_user and not is_self)
+
+
+def _is_authenticated_user(github: GitHub, login: str) -> bool:
+    response = github.user()
+    if response.status in (403, 404) and not response.rate_limited:
+        return False  # a token without a user, such as that of a GitHub App
+    if not response.ok:
+        # Guessing "no" would list the public repositories only, and retire the private ones.
+        raise _error(response)
+    found = response.data.get("login") if isinstance(response.data, dict) else None
+    if not isinstance(found, str):
+        raise _error(_failure(None, "unexpected answer: not a user"))
+    return found.lower() == login.lower()
 
 
 def lookup_repo(github: GitHub, org: str, name: str) -> RepoInfo | None:
-    """None for 404. The caller compares the owner (SCOPE-3)."""
+    """None for 404. The caller compares the owner (SCOPE-3). Raises InvalidRepoError too."""
     response = github.get(f"repos/{quote(org, safe='')}/{quote(name, safe='')}")
     if response.status == 404:
         return None

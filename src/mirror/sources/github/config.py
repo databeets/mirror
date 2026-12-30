@@ -14,9 +14,9 @@ from mirror.core.rootdir import resolve_root
 from mirror.core.schedule import parse_schedule
 from mirror.core.tomlconf import Table, load_toml
 from mirror.sources.github.layout import Layout
+from mirror.sources.github.types import is_alias
 
 CONFIG_FILE_NAME = "mirror-github.toml"
-ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
 _RESERVED_ALIASES = ("readme.md", "index.json")  # <root>/README.md, metadata/index.json (LAY-2)
 
@@ -135,7 +135,7 @@ def _read_orgs(document: Table) -> dict[str, OrgConfig]:
     aliases: dict[str, str] = {}  # lower case -> as written
     logins: dict[str, str] = {}  # lower case -> alias
     for alias in sorted(tables, key=str.lower):
-        if not re.fullmatch(ALIAS_PATTERN, alias) or alias.lower() in _RESERVED_ALIASES:
+        if not is_alias(alias) or alias.lower() in _RESERVED_ALIASES:
             raise ConfigError(f'{file}: [orgs] "{alias}" cannot be used as an alias')
         other = aliases.setdefault(alias.lower(), alias)
         if other != alias:

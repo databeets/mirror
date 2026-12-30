@@ -35,6 +35,7 @@ class World:
         self.org_errors: dict[str, tuple[int, str]] = {}  # login -> answer of its listing
         self.lookup_errors: dict[str, tuple[int, str]] = {}
         self.users: set[str] = set()
+        self.viewer: str | tuple[int, str] = "someone"  # the authenticated login, or a failure
         self.git: dict[tuple[str, str], Any] = {}  # (key, git command start) -> result
         self.clone_result: dict[str, Any] = {}  # repository name -> result or callable
         runner.on(["gh", "auth", "status"], ok())
@@ -102,6 +103,13 @@ class World:
 
     def _api(self, call: Call):
         path = call.args[2]
+        if path == "user":
+            if isinstance(self.viewer, tuple):
+                return _http(*self.viewer)
+            return ok(json.dumps({"login": self.viewer}))
+        path = path.replace(
+            "user/repos?affiliation=owner&visibility=all", f"users/{self.viewer}/repos?type=all"
+        )
         listing = re.fullmatch(r"(orgs|users)/([^/]+)/repos\?type=all&per_page=100&page=(\d+)", path)
         if listing:
             kind, login, page = listing[1], listing[2], int(listing[3])
@@ -110,7 +118,10 @@ class World:
             if login in self.org_errors:
                 return _http(*self.org_errors[login])
             found = [
-                r for asked, r in self.repos.items() if asked.startswith(f"{login.lower()}/")
+                r
+                for asked, r in self.repos.items()
+                if asked.startswith(f"{login.lower()}/")
+                and not (r.get("private") and "user/" not in call.args[2])
             ]
             return ok(json.dumps(found[(page - 1) * 100 : page * 100]))
         lookup = re.fullmatch(r"repos/([^/]+/[^/]+)", path)
@@ -137,10 +148,14 @@ class World:
         for (wanted, start), result in self.git.items():
             if wanted == key and command.startswith(start):
                 return result(call) if callable(result) else result
+        if command.startswith("for-each-ref"):
+            return ok("0123 commit\trefs/remotes/origin/other\n")
         if command.startswith("symbolic-ref"):
             return ok("main\n")
         if command.startswith("remote get-url"):
             return ok(f"git@github.com:{key}.git\n")
+        if command == "config --get-all remote.origin.fetch":
+            return ok("+refs/heads/*:refs/remotes/origin/*\n")
         if command.startswith("config --get"):
             return fail(1)
         return ok()

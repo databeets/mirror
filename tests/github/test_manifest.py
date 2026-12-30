@@ -74,7 +74,6 @@ def test_man_3_missing_manifest_is_empty(path):
         ({"repositories": {}}, "schema_version is None"),
         ({"schema_version": 1}, "no repositories object"),
         ({"schema_version": 1, "repositories": {"a/b": 1}}, "a/b: not an object"),
-        ({"schema_version": 1, "repositories": {"ab": {}}}, "not an <alias>/<name> key: ab"),
         (
             {"schema_version": 1, "repositories": {"a/b": {"github_size_kb": "x"}}},
             "a/b: github_size_kb: expected int",
@@ -125,3 +124,15 @@ def test_plan_1_has_a_clone(tmp_path):
     assert not has_clone(entry, layout)
     entry.last_status, entry.cloned_at = "failed", None
     assert not has_clone(entry, layout)
+
+
+@pytest.mark.parametrize(
+    "key", ["ab", "a/b/c", "acme/..", "../api", "acme/a b", ".github/tmp", "_retired/acme"]
+)
+def test_man_8_entry_with_a_bad_key_is_skipped_with_a_warning(path, key):
+    write(path, {"schema_version": 1, "repositories": {key: STORED, "acme/api": STORED}})
+    warnings = []
+    manifest = Manifest.load(path, warn=warnings.append)
+    assert [entry.key for entry in manifest.entries()] == ["acme/api"]
+    assert warnings == [f'manifest entry skipped: not an <alias>/<name> key: "{key}"']
+    assert len(Manifest.load(path).entries()) == 1

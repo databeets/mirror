@@ -158,7 +158,9 @@ def _status(args: argparse.Namespace, ctx: Context) -> int:
             _check_org(args.org, load_config(ctx, args.config))
         except ConfigError:
             pass  # the status object says so
-    status = source_status(ctx, args.config, disk=DuMeter(ctx), org=args.org)
+    status = source_status(
+        ctx, args.config, disk=DuMeter(ctx), org=args.org, warn=ctx.warn
+    )
     if args.json:
         ctx.out(json.dumps(status, indent=2, ensure_ascii=False))
     else:

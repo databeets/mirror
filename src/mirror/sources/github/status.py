@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -103,9 +103,17 @@ _METADATA_RUN_COUNTS = ("refreshed", "skipped_fresh", "skipped_budget", "failed"
 
 
 def source_status(
-    ctx: Context, config_path: Path | None, *, disk: DiskMeter, org: str | None = None
+    ctx: Context,
+    config_path: Path | None,
+    *,
+    disk: DiskMeter,
+    org: str | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """The source status object (STAT-3). Config and manifest problems are reported in it."""
+    """The source status object (STAT-3). Config and manifest problems are reported in it.
+
+    `warn` is told about skipped manifest entries; the daemon, which asks often, leaves it out.
+    """
     path = find_config(ctx, config_path)
     if path is not None:
         path = ctx.cwd / path
@@ -113,7 +121,7 @@ def source_status(
         return _without_config(None, None)
     try:
         config = load_config(ctx, path)
-        manifest = Manifest.load(config.layout.manifest_path)
+        manifest = Manifest.load(config.layout.manifest_path, warn=warn)
     except MirrorError as exc:
         return _without_config(path, str(exc))
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -19,6 +20,7 @@ RC_NOT_FOUND = 127
 RC_TIMEOUT = 124
 
 _TERMINATE_GRACE_SECONDS = 5.0
+_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/?#\s]*@", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -133,13 +135,33 @@ def _signal_group(process: subprocess.Popen[bytes], signum: int) -> None:
         pass
 
 
+_GIT_REPOSITORY_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+)
+
+
 def git_env(ctx: Context) -> dict[str, str]:
     """The environment of every git command (SYNC-8)."""
     env = dict(ctx.environ)
+    # Variables that point git at another repository must not reach a command meant for a mirror clone.
+    for name in _GIT_REPOSITORY_VARIABLES:
+        env.pop(name, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     return env
 
 
+def redact_urls(text: str) -> str:
+    """Hide the `user:password@` part of every URL in the text (SEC-6)."""
+    return _USERINFO.sub(r"\1<redacted>@", text)
+
+
 def quote_command(args: Sequence[str]) -> str:
-    return shlex.join(args)
+    """The command for display: shell-quoted, without credentials in URLs."""
+    return shlex.join(redact_urls(arg) for arg in args)
