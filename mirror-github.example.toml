@@ -1,0 +1,37 @@
+# Settings for `mirror github`. Copy to ./mirror-github.toml or
+# ~/.config/databeets/mirror-github.toml and edit.
+# Timestamps written by the tool are UTC; `schedule` is local time.
+
+[mirror]
+root = "$MIRROR_ROOT"         # absolute path, ~ path, or $MIRROR_ROOT; ~/.config/databeets/mirror.env can set it per machine
+workers = 8                   # parallel git operations
+clone = "blobless"            # blobless | shallow | full
+size_cap_mb = 1024            # larger repositories are skipped unless listed in allow_large
+schedule = ["06:15", "18:15"] # local times of scheduled syncs; one "HH:MM" string also works
+rate_sleep_seconds = 0        # minimum gap between the starts of git operations
+transport = "ssh"             # ssh | https
+
+[orgs.beets]                  # the table name is the alias: the folder name under the root
+github = "databeets"          # the GitHub organisation or user login
+mode = "all-non-archived"     # explicit | all-non-archived
+include = []                  # added on top of the mode; the only way to mirror an archived repository
+exclude = []                  # removed from the scope
+allow_large = []              # mirrored even when over size_cap_mb
+include_forks = true          # false leaves forks out, except those named in include
+
+[orgs.acme]
+github = "acme"
+mode = "explicit"             # only the repositories named in include
+include = ["api", "web"]
+exclude = []
+allow_large = ["web"]
+
+[roster]
+path = ""                     # reserved; ignored
+
+[metadata]
+enabled = true                # sync refreshes due snapshots after clone, fetch and retire
+tier = "core"                 # core | full
+max_age_days = 7
+budget = 1500                 # GitHub requests per run spent on metadata
+workers = 4
