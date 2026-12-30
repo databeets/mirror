@@ -109,7 +109,11 @@ def _git(ctx: Context, path: Path, *args: str, timeout: float = GIT_TIMEOUT) -> 
 def _git_error(result: Result) -> str:
     """SYNC-23."""
     lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
-    return redact_urls(lines[-1])[:MAX_ERROR_LENGTH] if lines else f"git exited {result.returncode}"
+    if not lines:
+        return f"git exited {result.returncode}"
+    # git's own verdict line when there is one: its advice after it ("Please make sure ...") says less.
+    verdicts = [line for line in lines if line.startswith(("fatal:", "error:"))]
+    return redact_urls(verdicts[-1] if verdicts else lines[-1])[:MAX_ERROR_LENGTH]
 
 
 def _os_error(exc: OSError) -> str:

@@ -250,7 +250,17 @@ def test_man_7_entry_exists_before_the_clone_starts(world, sync):
 
 
 @pytest.mark.parametrize(
-    ("stderr", "message"), [("", "git exited 9"), ("e" * 400, "e" * 300)]
+    ("stderr", "message"),
+    [
+        ("", "git exited 9"),
+        ("e" * 400, "e" * 300),
+        (
+            "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\n"
+            "and the repository exists.\n",
+            "fatal: Could not read from remote repository.",
+        ),
+        ("warning: x\nerror: first\nfatal: second\nhint: y\n", "fatal: second"),
+    ],
 )
 def test_sync_23_error_text(world, sync, stderr, message):
     world.repo("acme/api")

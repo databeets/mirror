@@ -624,7 +624,8 @@ can search it locally (for example with `rg` and `jq`) without calling the remot
   fetched, in the `diverged` case). They are not merged, reset or cleaned. The fetch is tried
   again on every later sync (FETCH-1).
 - SYNC-23. A failed git command gives `last_status` `failed` and `last_error` set to the last
-  non-empty line of the command's stderr, at most 300 characters, or `git exited <code>` when
+  line of the command's stderr that starts with `fatal:` or `error:` (the last non-empty line
+  when there is none), at most 300 characters, or `git exited <code>` when
   stderr is empty. Credentials in URLs are redacted first (SEC-6).
 - SYNC-24. A repository with action `up_to_date` runs no git command. Its entry gets
   `last_status` `up_to_date` and an empty `last_error` in step 6 of SYNC-1.
